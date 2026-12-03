@@ -6,11 +6,14 @@ import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from handwriter.extract import extract_font
+from handwriter.printing import (INK_CHOICES, apply_readings, load_settings, make_test_sheet, render_print,
+                                 save_settings)
 from handwriter.render import list_sheets, read_text, render_text
 from handwriter.template import CHARSETS, DEFAULT_SETS, append_template, generate_template
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHEETS_DIR = os.path.join(HERE, "листы")     # сохранённые фото чистых страниц, берутся по очереди
+PRINT_CFG = os.path.join(HERE, "печать.json")  # размеры тетради и поправки принтера (запоминаются)
 SET_NAMES = {"ru_lower": "русские строчные", "ru_upper": "русские заглавные", "digits": "цифры",
              "punct": "знаки препинания", "en_lower": "латинские строчные", "en_upper": "латинские заглавные",
              "ua": "украинские буквы (і ї є ґ)"}
@@ -27,7 +30,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Рукописный конспект")
-        self.geometry("820x720")
+        self.geometry("860x800")
         self.q = queue.Queue()
         self.font_dir = tk.StringVar(value=os.path.join(HERE, "my_font"))
 
@@ -42,6 +45,8 @@ class App(tk.Tk):
         nb.add(self.tab_template(nb), text="1. Шаблон")
         nb.add(self.tab_extract(nb), text="2. Мой почерк")
         nb.add(self.tab_render(nb), text="3. Конспект")
+        nb.add(self.tab_print(nb), text="4. Печать на тетрадь")
+        self.nb = nb
 
         self.log_box = tk.Text(self, height=8, state="disabled", bg="#f4f4f4")
         self.log_box.pack(fill="x", padx=8, pady=8)
@@ -238,6 +243,10 @@ class App(tk.Tk):
         ttk.Button(r, text="Собрать конспект", command=self.render).pack(side="right")
         ttk.Button(r, text="Открыть результат (все страницы)",
                    command=lambda: open_path(self.out_dir.get())).pack(side="right", padx=6)
+        r = ttk.Frame(f)
+        r.pack(fill="x", pady=(6, 0))
+        ttk.Button(r, text="Собрать для печати на настоящую тетрадь (вкладка 4)",
+                   command=self.render_print).pack(side="right")
         return f
 
     def load_txt(self):
@@ -286,27 +295,44 @@ class App(tk.Tk):
             self.ink = [int(x) for x in c[0]]
             self.ink_btn.configure(text=f"Цвет чернил: {c[1]}")
 
-    def render(self):
+    def _render_opts(self):
+        """Настройки почерка с вкладки 3 (общие для картинки и для печати) или None."""
+        try:
+            o = {k: float(v.get()) for k, v in self.opt.items()}
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Конспект", "В настройках должны быть числа (дробная часть через точку).")
+            return None
+        o["cells_per_line"] = int(o["cells_per_line"])
+        o["ink_rgb"] = self.ink
+        return o
+
+    def _text_and_font(self):
         text = self.text.get("1.0", "end").strip()
-        fd, paper, out = self.font_dir.get(), self.paper.get(), self.out_dir.get()
         if not text:
-            messagebox.showwarning("Конспект", "Вставьте текст конспекта.")
-            return
-        if not os.path.exists(os.path.join(fd, "font.json")):
+            messagebox.showwarning("Конспект", "Вставьте текст конспекта (вкладка 3).")
+            return None
+        if not os.path.exists(os.path.join(self.font_dir.get(), "font.json")):
             messagebox.showwarning("Конспект", "Почерк ещё не загружен (вкладка 2).")
+            return None
+        return text
+
+    def render(self):
+        text = self._text_and_font()
+        fd, paper, out = self.font_dir.get(), self.paper.get(), self.out_dir.get()
+        if text is None:
             return
         if not os.path.exists(paper) or not list_sheets(paper):
             messagebox.showwarning("Конспект", "Нет фото чистого листа: положите фото страниц в папку листов "
                                                "или выберите одно фото.")
             return
+        o = self._render_opts()
+        if o is None:
+            return
         try:
-            o = {k: float(v.get()) for k, v in self.opt.items()}
             o["start_sheet"] = max(1, int(self.start_sheet.get()))
         except (tk.TclError, ValueError):
-            messagebox.showwarning("Конспект", "В настройках должны быть числа (дробная часть через точку).")
+            messagebox.showwarning("Конспект", "«Начать с листа №» — должно быть число.")
             return
-        o["cells_per_line"] = int(o["cells_per_line"])
-        o["ink_rgb"] = self.ink
         self.log("Собираю конспект…")
 
         def done(paths):
@@ -314,6 +340,172 @@ class App(tk.Tk):
             if paths:
                 open_path(paths[0] if len(paths) == 1 else os.path.dirname(paths[0]))
         self.run_bg(lambda: render_text(text, fd, paper, out, log=self.log, **o), done)
+
+    # ---------- 4. печать на настоящую тетрадь ----------
+    def tab_print(self, nb):
+        f = ttk.Frame(nb, padding=10)
+        ttk.Label(f, text="Принтер печатает ТОЛЬКО почерк синим цветом — прямо на настоящие листы тетради.\n"
+                          "Клетки и красное поле уже есть на бумаге, поэтому лист выглядит как написанный ручкой.\n"
+                          "Текст и размер букв берутся с вкладки 3.", justify="left").pack(anchor="w")
+        self.ps = load_settings(PRINT_CFG)
+        self.pv = {}
+
+        box = ttk.LabelFrame(f, text="1. Тетрадь (измерьте линейкой один раз — всё запоминается)", padding=6)
+        box.pack(fill="x", pady=(8, 4))
+        r = ttk.Frame(box)
+        r.pack(fill="x")
+        v = self.pv["fmt"] = tk.StringVar(value=self.ps["fmt"])
+        ttk.Radiobutton(r, text="Отдельные листы", value="leaf", variable=v).pack(side="left")
+        ttk.Radiobutton(r, text="Двойные листы (разогнуть скрепки, напечатать, собрать тетрадь обратно)",
+                        value="bifolio", variable=v).pack(side="left", padx=12)
+        r = ttk.Frame(box)
+        r.pack(fill="x", pady=2)
+        v = self.pv["ruling"] = tk.StringVar(value=self.ps["ruling"])
+        ttk.Radiobutton(r, text="в клетку", value="grid", variable=v).pack(side="left")
+        ttk.Radiobutton(r, text="в линейку", value="lined", variable=v).pack(side="left", padx=12)
+        g = ttk.Frame(box)
+        g.pack(fill="x")
+        spec = [("page_w", "Ширина страницы, мм", 60, 300, 0.5),
+                ("page_h", "Высота страницы, мм", 60, 400, 0.5),
+                ("margin", "От края до красной линии, мм", 0, 80, 0.5),
+                ("cell", "Клетка, мм", 3, 10, 0.1),
+                ("inner", "Отступ от корешка, мм", 3, 40, 1),
+                ("line_step", "Шаг линейки, мм", 4, 15, 0.1),
+                ("top", "Отступ сверху, мм", 5, 60, 1),
+                ("bottom", "Отступ снизу, мм", 5, 60, 1),
+                ("notebook_sheets", "Листов в тетради (для двойных)", 2, 200, 2),
+                ("start_page", "Начать со страницы № (для двойных)", 1, 400, 1)]
+        for i, (key, label, lo, hi, step) in enumerate(spec):
+            v = self.pv[key] = tk.DoubleVar(value=self.ps[key])
+            ttk.Label(g, text=label).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=4, pady=1)
+            ttk.Spinbox(g, from_=lo, to=hi, increment=step, textvariable=v, width=7).grid(
+                row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(4, 24))
+        ttk.Label(box, text="Ширина — одной страницы (у двойного листа — половина). Поле: от внешнего края страницы "
+                            "до красной линии,\n0 — если красной линии нет. Листов в тетради — число с обложки "
+                            "(12, 18, 24, 48…).", foreground="#666", justify="left").pack(anchor="w", pady=(4, 0))
+
+        box = ttk.LabelFrame(f, text="2. Пробный лист (один раз на принтер и пачку тетрадей)", padding=6)
+        box.pack(fill="x", pady=4)
+        r = ttk.Frame(box)
+        r.pack(fill="x")
+        ttk.Button(r, text="Сделать пробный лист (PDF)", command=self.make_test).pack(side="left")
+        ttk.Label(r, text="Распечатайте его с двух сторон на тетрадном листе — так же, как потом конспект.",
+                  foreground="#666").pack(side="left", padx=8)
+        g = ttk.Frame(box)
+        g.pack(fill="x", pady=4)
+        ttk.Label(g, text="Шкала «поле»: на каком\nчисле красная линия?").grid(row=0, column=1, padx=6)
+        ttk.Label(g, text="Шкала «клетки»: какая черточка\nлегла точно на линию клетки?").grid(row=0, column=2, padx=6)
+        self.read = {}
+        for i, (side, name) in enumerate((("front", "Лицевая (снаружи):"), ("back", "Оборот (внутри):")), 1):
+            ttk.Label(g, text=name).grid(row=i, column=0, sticky="w")
+            for j, kind in enumerate(("ruler", "vern"), 1):
+                v = self.read[(side, kind)] = tk.StringVar()
+                ttk.Entry(g, textvariable=v, width=8).grid(row=i, column=j, pady=1)
+        ttk.Button(g, text="Учесть показания", command=self.apply_readings).grid(row=1, column=3, padx=10)
+        ttk.Button(g, text="Сбросить поправки", command=self.reset_shifts).grid(row=2, column=3, padx=10)
+        ttk.Label(box, text="Если на двух шкалах «поле» числа разные — впишите среднее. Пустое поле — без изменений.",
+                  foreground="#666").pack(anchor="w")
+        self.shift_info = ttk.Label(box, foreground="#225")
+        self.shift_info.pack(anchor="w", pady=2)
+        self.update_shift_info()
+        v = self.pv["back_rot180"] = tk.BooleanVar(value=bool(self.ps["back_rot180"]))
+        ttk.Checkbutton(box, text="Оборот вышел вверх ногами («↑ верх» смотрит вниз) — переворачивать его",
+                        variable=v).pack(anchor="w")
+        r = ttk.Frame(box)
+        r.pack(fill="x", pady=(4, 0))
+        ttk.Label(r, text="Цвет ручки: образец №").pack(side="left")
+        v = self.pv["ink_choice"] = tk.IntVar(value=int(self.ps["ink_choice"]))
+        ttk.Spinbox(r, from_=0, to=max(INK_CHOICES), textvariable=v, width=4).pack(side="left", padx=5)
+        ttk.Label(r, text="(с пробного листа; 0 — цвет со скана или выбранный на вкладке 3)",
+                  foreground="#666").pack(side="left")
+
+        r = ttk.Frame(f)
+        r.pack(fill="x", pady=8)
+        ttk.Button(r, text="3. Собрать для печати", command=self.render_print).pack(side="left")
+        ttk.Button(r, text="Открыть папку печати", command=lambda: open_path(self.print_dir())).pack(side="left", padx=6)
+        return f
+
+    def print_dir(self):
+        d = os.path.join(self.out_dir.get(), "печать")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _print_spec(self):
+        """Настройки тетради из окна (и сохраняет их) или None."""
+        s = dict(self.ps)
+        try:
+            for k, v in self.pv.items():
+                s[k] = v.get()
+            for k in ("notebook_sheets", "start_page", "ink_choice"):
+                s[k] = int(float(s[k]))
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Печать", "В размерах тетради должны быть числа (дробная часть через точку).")
+            return None
+        s["back_rot180"] = bool(s["back_rot180"])
+        self.ps = s
+        save_settings(PRINT_CFG, s)
+        return s
+
+    def update_shift_info(self):
+        s = self.ps
+        self.shift_info.configure(
+            text=f"Поправки сейчас: лицевая — вправо {s['front_dx']:+.1f} мм, вниз {s['front_dy']:+.1f} мм;  "
+                 f"оборот — вправо {s['back_dx']:+.1f} мм, вниз {s['back_dy']:+.1f} мм")
+
+    def apply_readings(self):
+        s = self._print_spec()
+        if s is None:
+            return
+        vals = {}
+        try:
+            for key, v in self.read.items():
+                t = v.get().strip().replace(",", ".").replace("−", "-")
+                vals[key] = float(t) if t else None
+        except ValueError:
+            messagebox.showwarning("Печать", "Показания шкал — числа, например 3 или -2.")
+            return
+        if all(x is None for x in vals.values()):
+            messagebox.showinfo("Печать", "Впишите числа с пробного листа.")
+            return
+        for side in ("front", "back"):
+            apply_readings(s, side, vals[(side, "ruler")], vals[(side, "vern")])
+        save_settings(PRINT_CFG, s)
+        for v in self.read.values():
+            v.set("")
+        self.update_shift_info()
+        self.log("Поправки учтены. Можно напечатать пробный лист ещё раз: теперь на шкале «поле» красная линия "
+                 "должна попасть на 0, а на линию клетки — черточка 0.")
+
+    def reset_shifts(self):
+        if not messagebox.askyesno("Печать", "Обнулить поправки принтера?"):
+            return
+        s = self._print_spec()
+        if s is None:
+            return
+        for k in ("front_dx", "front_dy", "back_dx", "back_dy"):
+            s[k] = 0.0
+        save_settings(PRINT_CFG, s)
+        self.update_shift_info()
+
+    def make_test(self):
+        s, o = self._print_spec(), self._render_opts()
+        if s is None or o is None:
+            return
+        fd, out = self.font_dir.get(), self.print_dir()
+        self.log("Делаю пробный лист…")
+        self.run_bg(lambda: make_test_sheet(fd, s, out, log=self.log, **o), open_path)
+
+    def render_print(self):
+        text = self._text_and_font()
+        if text is None:
+            return
+        s, o = self._print_spec(), self._render_opts()
+        if s is None or o is None:
+            return
+        fd, out = self.font_dir.get(), self.print_dir()
+        self.log("Собираю конспект для печати на тетрадь…")
+        self.run_bg(lambda: render_print(text, fd, s, out, log=self.log, **o),
+                    lambda paths: open_path(out))
 
 
 if __name__ == "__main__":

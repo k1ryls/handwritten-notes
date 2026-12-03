@@ -207,12 +207,19 @@ class Composer:
     """Пишет текст строка за строкой. Листов может быть несколько (например, правая и левая
     страница тетради): каждая следующая страница конспекта берёт следующий лист по очереди."""
 
-    def __init__(self, font, papers, opts, rng, start=0):
-        self.f, self.o, self.rng = font, opts, rng
+    def __init__(self, font, papers, opts, rng, start=0, packer=None):
+        """papers — фото листов [(имя, картинка, масштаб)] или готовые листы-словари
+        (печать на настоящую тетрадь: строки уже размечены в мм, рисуем только чернила).
+        packer(canvas) — чем заменить готовую страницу в self.pages (экономия памяти)."""
+        self.f, self.o, self.rng, self.packer = font, opts, rng, packer
         if isinstance(papers, np.ndarray):
             papers = [("лист", papers, 1.0)]
         self.sheets = []
-        for name, img, f in papers:
+        for p in papers:
+            if isinstance(p, dict):
+                self.sheets.append(p)
+                continue
+            name, img, f = p
             info = detect_lines(img)
             rows, pitch = plan_rows(
                 info, opts["cells_per_line"], opts["descender"], opts["baseline_lift"],
@@ -227,14 +234,24 @@ class Composer:
         self._new_page()
 
     def _use_sheet(self, s):
-        self.sheet, self.paper, self.info, self.rows, self.pitch = s, s["img"], s["info"], s["rows"], s["pitch"]
+        self.sheet, self.paper, self.info = s, s.get("img"), s.get("info")
+        self.rows, self.pitch = s["rows"], s["pitch"]
         self.xh = self.o["size"] * self.pitch        # высота строчных букв на листе, px
         self.scale = self.xh / self.f.xheight        # шаблон -> лист
 
+    def finish(self):
+        """Упаковывает последнюю страницу (если задан packer)."""
+        if self.packer and self.pages and isinstance(self.pages[-1], np.ndarray):
+            self.pages[-1] = self.packer(self.pages[-1])
+
     # ---------- раскладка ----------
     def _new_page(self):
+        self.finish()
         self._use_sheet(self.sheets[(self.start + len(self.pages)) % len(self.sheets)])
-        self.canvas = self.paper.astype(np.float32) / 255.0
+        if self.paper is not None:
+            self.canvas = self.paper.astype(np.float32) / 255.0
+        else:   # печать на настоящий лист: холст — только «сколько чернил» в каждой точке (0…1)
+            self.canvas = np.zeros(self.sheet["shape"], np.float32)
         self.pages.append(self.canvas)
         self.page_sheets.append(self.sheet)
         self.row = -1
@@ -390,9 +407,12 @@ class Composer:
         ya, yb = max(0, y0), min(H, y0 + h)
         if xa >= xb or ya >= yb:
             return
-        a = np.clip(a[ya - y0:yb - y0, xa - x0:xb - x0], 0, 1)[..., None]
+        a = np.clip(a[ya - y0:yb - y0, xa - x0:xb - x0], 0, 1)
         reg = self.canvas[ya:yb, xa:xb]
-        reg *= 1 - a * (1 - self.ink)
+        if reg.ndim == 2:          # только чернила: покрытие складывается как у ручки
+            reg += a * (1 - reg)
+        else:
+            reg *= 1 - a[..., None] * (1 - self.ink)
         self.used_pages.add(len(self.pages) - 1)
 
 
