@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from . import tasks
 from .extract import imwrite_any
 from .render import DEFAULTS, Composer, HandFont
 
@@ -297,9 +298,7 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
         f"{len(recto['rows'])}, печать {spec['dpi']} dpi.")
 
     comp = Composer(font, [recto, verso], o, rng, start=start % 2, packer=_pack)
-    text = text.replace("\r", "").replace("\t", " ").replace("…", "...")
-    for par in text.split("\n"):
-        comp.paragraph(par)
+    tasks.write(comp, text)      # абзацы и задачи «Дано | Розв'язок»
     comp.finish()
     while len(comp.pages) > 1 and len(comp.pages) - 1 not in comp.used_pages:
         comp.pages.pop()

@@ -14,6 +14,17 @@ from handwriter.template import CHARSETS, DEFAULT_SETS, append_template, generat
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHEETS_DIR = os.path.join(HERE, "листы")     # сохранённые фото чистых страниц, берутся по очереди
 PRINT_CFG = os.path.join(HERE, "печать.json")  # размеры тетради и поправки принтера (запоминаются)
+TASK_TEMPLATE = """
+Задача 1. Визначити тиск води на дні резервуара, якщо глибина води 40 см.
+Дано:
+h = 40 см | 0,4 м
+ρ = 1000 кг/м³
+g = 9,81 м/с²
+Знайти: p – ?
+Розв'язок:
+1) За основним рівнянням гідростатики: p = ρ * g * h = 1000 * 9,81 * 0,4 = {ρ*g*h} Па.
+Відповідь: p ≈ {p/1000:2} кПа.
+"""
 SET_NAMES = {"ru_lower": "русские строчные", "ru_upper": "русские заглавные", "digits": "цифры",
              "punct": "знаки препинания", "en_lower": "латинские строчные", "en_upper": "латинские заглавные",
              "ua": "украинские буквы (і ї є ґ)"}
@@ -189,6 +200,8 @@ class App(tk.Tk):
         bar.pack(fill="x")
         ttk.Label(bar, text="Текст конспекта (пустая строка = отступ между абзацами):").pack(side="left")
         ttk.Button(bar, text="Открыть .txt…", command=self.load_txt).pack(side="right")
+        ttk.Button(bar, text="Вставить задачу (Дано / Розв'язок)",
+                   command=self.insert_task).pack(side="right", padx=6)
         self.text = tk.Text(f, height=10, wrap="word")
         self.text.pack(fill="both", expand=True, pady=4)
 
@@ -249,8 +262,16 @@ class App(tk.Tk):
                    command=self.render_print).pack(side="right")
         return f
 
+    def insert_task(self):
+        """Заготовка задачи в месте курсора: оформление «Дано | Розв'язок» и подсчёт в {…}."""
+        self.text.insert("insert", TASK_TEMPLATE)
+        self.text.see("insert")
+        self.log("Вставлена заготовка задачи. После «|» — перевод в СІ; в {фигурных скобках} программа "
+                 "сама посчитает число (переменные — из «Дано» и из прошлых строк решения). "
+                 "Пример — файл задачі_механіка_рідин.txt («Открыть .txt…»).")
+
     def load_txt(self):
-        p = filedialog.askopenfilename(filetypes=[("Текст", "*.txt"), ("Все файлы", "*.*")])
+        p = filedialog.askopenfilename(initialdir=HERE, filetypes=[("Текст", "*.txt"), ("Все файлы", "*.*")])
         if p:
             try:
                 self.text.delete("1.0", "end")

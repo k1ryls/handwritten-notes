@@ -1,4 +1,5 @@
 """Сборка конспекта: текст -> рукописные символы на фото чистого листа."""
+import contextlib
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import symbols, tasks
 from .extract import INSET, SINGLE_STROKE, clean_alpha, imread_any, imwrite_any, trim
 from .paper import auto_orient, detect_lines, plan_rows, preview_rows, row_offset
 
@@ -26,14 +28,42 @@ _LOOK = "аaеeоoрpсcуyхxАAВBЕEКKМMНHОOРPСCТTХX0О3З"
 for _i in range(0, len(_LOOK), 2):
     FALLBACK.setdefault(_LOOK[_i], _LOOK[_i + 1])
     FALLBACK.setdefault(_LOOK[_i + 1], _LOOK[_i])
+for _k, _v in symbols.FALLBACK_EXTRA.items():      # греческие буквы и знаки для физики
+    FALLBACK.setdefault(_k, _v)
 
 # Сетка высот (в высотах строчных относительно базовой линии) для расстановки букв по контуру.
 YGRID = np.arange(-2.2, 1.6, 0.05)
 KERN_GAP = 0.16   # минимальный зазор между чернилами соседних букв, в высотах строчных
 SQUASH_MIN = 0.55  # насколько можно сжать хвост/верх буквы по вертикали, прежде чем уменьшать её целиком
+TASK_LEFT_SIZE = 0.86   # в колонках «Дано» и «СІ» задачи пишут чуть мельче
+REL_SIGNS = {"=", "≈", "<", ">", "≤", "≥", "≠", "+", "-", "–", "−", "→"}
+NUM_WORD = re.compile(r"^[(−-]?\d[\d,.·⁰¹²³⁴⁵⁶⁷⁸⁹⁻]*$")
+UNIT_WORD = re.compile(r"^[^\W\d_]{1,4}[⁰¹²³]?(?:[/·][^\W\d_]{1,4}[⁰¹²³]?)*[.,;:)]*$")
+STEP_WORD = re.compile(r"^\d+[).]$")
+OP_CHARS = "·/=+−×"
+TIGHT = 0.5     # в формулах пробелы у «=» и между числом и единицей пишут уже обычных
+
+
+class Tight(list):
+    """Слово, перед которым в строке узкий пробел (см. TIGHT)."""
+
+
+def _break_points(word):
+    """Где можно перенести слитную формулу (после знака): сначала после «=», потом вне скобок,
+    потом где угодно; в каждой группе — с конца, чтобы на строке уместилось побольше."""
+    depth, eq, top, inner = 0, [], [], []
+    for p, c in enumerate(word[:-1]):
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth = max(0, depth - 1)
+        elif c in OP_CHARS and p > 0:
+            (eq if c == "=" and depth == 0 else top if depth == 0 else inner).append(p)
+    return eq[::-1] + top[::-1] + inner[::-1]
 
 # Буквы, которые можно получить из других: є = отражённая э, ї = і с двумя точками.
-DERIVED = {"є": ("э", "mirror"), "Є": ("Э", "mirror"), "ї": ("і", "two_dots"), "Ї": ("І", "two_dots")}
+DERIVED = {"є": ("э", "mirror"), "Є": ("Э", "mirror"), "ї": ("і", "two_dots"), "Ї": ("І", "two_dots"),
+           **symbols.DERIVED_EXTRA}
 
 
 def _mirror(g):
@@ -91,6 +121,31 @@ class HandFont:
         self.ink_rgb = meta.get("ink_rgb", [30, 40, 120])
         self.missing, self.cache = set(), {}
         self._fix_punct()
+        self.stroke_w, self.ink_alpha = self._pen()
+        dash = self.by_char.get("-")
+        if dash and max(g["w"] for g in dash) < 0.5 * self.xheight:
+            # дефис из шаблона вырезался точкой — «будь.який», «Гідростат.» — рисуем его ручкой
+            self.by_char["-"] = [dict(g, char="-") for g in
+                                 symbols.synth("‐", self.xheight, self.stroke_w, self.ink_alpha)]
+
+    def _pen(self):
+        """Толщина штриха ручки (px шаблона) и плотность чернил — для дорисованных символов
+        и линий в задачах: ширина штриха ≈ 2·площадь / периметр."""
+        ws, al = [], []
+        for gl in self.by_char.values():
+            for g in gl:
+                m = (g["img"] > 0.4).astype(np.uint8)
+                area = int(m.sum())
+                if area < 30:
+                    continue
+                cnts, _ = cv2.findContours(m, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+                per = sum(cv2.arcLength(c, True) for c in cnts)
+                if per > 0:
+                    ws.append(2 * area / per)
+                    al.append(float(np.median(g["img"][m > 0])))
+        if not ws:
+            return 0.07 * self.xheight, 0.9
+        return float(np.median(ws)), float(np.median(al))
 
     def _fix_punct(self):
         """В пустой рамке запятую и точку часто пишут крупно — в тексте они тогда
@@ -185,7 +240,14 @@ class HandFont:
                 src, how = DERIVED[c]
                 base = self._lookup(src, seen)
                 if base:
-                    return [_mirror(g) if how == "mirror" else _two_dots(g) for g in base]
+                    if how == "mirror":
+                        return [_mirror(g) for g in base]
+                    if how == "two_dots":
+                        return [_two_dots(g) for g in base]
+                    return [dict(symbols.derive(g, how, self.xheight, self.stroke_w, self.ink_alpha, k), char=c)
+                            for k, g in enumerate(base)]
+            if c in symbols.SYNTH:
+                return symbols.synth(c, self.xheight, self.stroke_w, self.ink_alpha)
             if c in FALLBACK:
                 queue.append(FALLBACK[c])
             if c.swapcase() != c:
@@ -344,6 +406,234 @@ class Composer:
             self.x += self.o["word_spacing"] * self.xh * (1 + self.rng.uniform(-0.2, 0.2) * self.o["jitter"])
             self.line_empty = False
 
+    # ---------- задача «Дано | СІ | Розв'язок» ----------
+    @contextlib.contextmanager
+    def _size(self, f):
+        """Временно пишем мельче (в колонках «Дано» и «СІ»)."""
+        xh, sc = self.xh, self.scale
+        self.xh, self.scale = xh * f, sc * f
+        try:
+            yield
+        finally:
+            self.xh, self.scale = xh, sc
+
+    def _text_width(self, text):
+        sp = self.o["word_spacing"] * self.xh
+        ws = [self._width(it) for it in (self._word_items(w) for w in text.split()) if it]
+        return sum(ws) + sp * max(0, len(ws) - 1)
+
+    def _wrap(self, text, width, indent=0.0):
+        """Текст -> строки слов не шире width px (строки после первой — уже на indent).
+        Слова (варианты букв) выбираются здесь же и потом рисуются ровно такими."""
+        sp = self.o["word_spacing"] * self.xh * (1 + 0.2 * self.o["jitter"])
+        rows, cur, cur_w = [], [], 0.0
+
+        wfun = width if callable(width) else (lambda k: width)   # ширина может зависеть от номера строки
+
+        def lim():
+            return wfun(len(rows)) - (indent if rows else 0.0)
+        # куски, которые не разрываем между строками: «x =» (знак остаётся в конце строки),
+        # «39240 Па» (число со своей единицей), «1) Площа» (номер шага со словом)
+        chunks = []
+        for word in text.split():
+            items = self._word_items(word)
+            if not items:
+                continue
+            prev = chunks[-1][-1][0] if chunks else ""
+            if chunks and (word in REL_SIGNS or (NUM_WORD.match(prev) and UNIT_WORD.match(word))
+                           or (len(chunks[-1]) == 1 and STEP_WORD.match(prev))):
+                chunks[-1].append((word, items))
+            else:
+                chunks.append([(word, items)])
+        prev = ""
+        for ch in chunks:
+            wch = [self._width(it) for _, it in ch]
+            cw = sum(wch) + sp * TIGHT * (len(wch) - 1)
+            if cur and cur_w + sp + cw > lim() and cw <= wfun(len(rows) + 1) - indent:
+                rows.append(cur)                         # кусок целиком на следующую строку
+                cur, cur_w = [], 0.0
+            for j, ((word, items), w) in enumerate(zip(ch, wch)):
+                tight = bool(j) or prev in REL_SIGNS
+                gap = sp * (TIGHT if tight else 1.0)
+                prev = word
+                if cur and cur_w + gap + w > lim():
+                    rows.append(cur)
+                    cur, cur_w = [], 0.0
+                while w > lim():         # длинная формула — переносим после знака «·», «/», «=»…
+                    cut = None
+                    for p in _break_points(word):
+                        it = self._word_items(word[:p + 1])
+                        if self._width(it) <= lim():
+                            cut = (p, it)
+                            break
+                    if cut is None:
+                        break
+                    rows.append([cut[1]])
+                    word = word[cut[0] + 1:]
+                    items = self._word_items(word)
+                    w = self._width(items)
+                while w > lim() and len(items) > 1:      # слово длиннее колонки — с переносом
+                    hy = self._word_items("-")
+                    n = len(items) - 1
+                    while n > 1 and self._width(items[:n] + hy) > lim():
+                        n -= 1
+                    rows.append([items[:n] + hy])
+                    items = items[n:]
+                    w = self._width(items)
+                cur_w = w if not cur else cur_w + gap + w
+                cur.append(Tight(items) if cur and tight else items)
+        if cur:
+            rows.append(cur)
+        return rows or [[]]
+
+    def _draw_words(self, words, x_left, x_right, top=None):
+        """Одна строка колонки: слова между x_left и x_right; чернила не выходят за колонку."""
+        R0, j = self.R, self.o["jitter"]
+        pad = 0.25 * self.xh
+        self.R = dict(R0, left=x_left, right=x_right, clip_l=max(R0["clip_l"], x_left - pad),
+                      clip_r=min(R0["clip_r"], x_right + pad))
+        if top is not None:
+            self.R["top"] = max(R0["top"], top)
+        self.x = x_left + self.rng.uniform(0, 0.1) * self.xh * j
+        for k, items in enumerate(words):
+            if k:
+                f = TIGHT if isinstance(items, Tight) else 1.0
+                self.x += self.o["word_spacing"] * self.xh * f * (1 + self.rng.uniform(-0.2, 0.2) * j)
+            self._draw_items(items)
+        self.R = R0
+
+    def _pen_line(self, x0, y0, x1, y1, lim=None):
+        """Линия ручкой по линейке: ровная, но живая — чуть «дышит» нажим и толщина."""
+        sw = max(1.5, self.f.stroke_w * self.scale * self.rng.uniform(0.9, 1.05))
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1:
+            return
+        n = max(3, int(L / (0.6 * self.xh)))
+        nx, ny = -(y1 - y0) / L, (x1 - x0) / L
+        amp = 0.025 * self.xh * self.o["jitter"]
+        k = np.convolve(np.array([self.rng.uniform(-1, 1) for _ in range(n + 4)]), np.ones(5) / 5, "valid")
+        t = np.linspace(0, 1, n)
+        bend = self.rng.uniform(-1, 1) * 0.03 * self.xh * self.o["jitter"]   # линейка чуть повёрнута
+        off = k[:n] * amp * 2.2 + bend * np.sin(np.pi * t)
+        xs, ys = x0 + (x1 - x0) * t + nx * off, y0 + (y1 - y0) * t + ny * off
+        pad = int(math.ceil(sw * 2)) + 3
+        bx, by = int(math.floor(xs.min())) - pad, int(math.floor(ys.min())) - pad
+        w, h = int(math.ceil(xs.max())) + pad - bx, int(math.ceil(ys.max())) + pad - by
+        a = np.zeros((h, w), np.uint8)
+        pts = np.stack([(xs - bx) * 8, (ys - by) * 8], axis=1).round().astype(np.int32)
+        cv2.polylines(a, [pts], False, 255, int(round(sw)), cv2.LINE_AA, shift=3)
+        a = cv2.GaussianBlur(a.astype(np.float32) / 255.0, (0, 0), 0.6)
+        a *= self.f.ink_alpha * self.rng.uniform(0.85, 0.97)
+        self._blend(a, bx, by, lim=lim)
+
+    def task(self, t):
+        """Задача: слева «Дано» (перевод в СІ — там же: «d = 40 см = 0,4 м»), под чертой — что
+        найти; одна линия, справа «Розв'язок» с шагами и «Відповідь». Когда «Дано» кончилось,
+        решение продолжается на всю ширину строки — место не пропадает."""
+        if not self.line_empty:
+            self._next_row()
+        R = self.R
+        W0, pad, xh = R["right"] - R["left"], 0.6 * self.xh, self.xh
+        small = TASK_LEFT_SIZE
+        # перевод в СІ пишется тут же: «d = 40 см = 0,4 м», а если не влезает — строкой ниже «= 0,4 м»
+        lines = [t.heads["given"]] + [g for g, _ in t.given] + ["= " + s for _, s in t.given if s] + t.unknown
+        with self._size(small):                  # в «Дано» пишут чуть мельче
+            lword = max(self._text_width(w) for x in lines for w in x.split())
+            # раскладываем «Дано» в колонку шириной до 40 % строки (слово или число не разрываем)…
+            cap = max(0.4 * W0, min(lword * 1.04 + 1.7 * pad, 0.45 * W0)) - 1.5 * pad
+            left, lind = [self._wrap(t.heads["given"], cap)[0]], [0.0]      # строки и их отступы
+            for g, si in t.given:
+                one = self._wrap(g + " = " + si, cap) if si else None
+                if one is not None and len(one) == 1:
+                    left += one
+                    lind += [0.0]
+                    continue
+                rows = self._wrap(g, cap, indent=0.8 * xh)
+                left += rows
+                lind += [0.0] + [0.8 * xh] * (len(rows) - 1)
+                if si:
+                    rows = self._wrap("= " + si, cap - 0.8 * xh)
+                    left += rows
+                    lind += [0.8 * xh] * len(rows)
+            line_after = len(left)               # под последней строкой «Дано» — черта
+            for u in t.unknown:
+                rows = self._wrap(u, cap)
+                left += rows
+                lind += [0.0] * len(rows)
+            # …а линию ставим сразу за самой длинной строкой: справа больше места для решения
+            sp = self.o["word_spacing"] * self.xh * (1 + 0.2 * self.o["jitter"])
+            used = max(ind + sum(self._width(it) for it in row)
+                       + sum(sp * (TIGHT if isinstance(it, Tight) else 1.0) for it in row[1:])
+                       for row, ind in zip(left, lind) if row)
+        wd = max(used + 1.5 * pad + 0.12 * xh, 0.22 * W0)
+        n_left = len(left)
+
+        def width_at(r):                         # рядом с «Дано» — правая часть, ниже — вся строка
+            return (W0 - wd - 1.5 * pad) if r < n_left else (W0 - 0.3 * pad)
+
+        right, indents = [self._wrap(t.heads["sol"], width_at(0))[0]], [0.0]
+        for s in t.steps:
+            m = re.match(r"^\s*(\d+\s*[).])\s+", s)
+            ind = self._text_width(m.group(1)) + self.o["word_spacing"] * xh if m else 0.0
+            rr = self._wrap(s, lambda k, r0=len(right): width_at(r0 + k), indent=ind)
+            right += rr
+            indents += [0.0] + [ind] * (len(rr) - 1)
+        if t.answer:
+            ar = self._wrap(t.heads["ans"] + " " + t.answer, lambda k, r0=len(right): width_at(r0 + k))
+            right += ar
+            indents += [0.0] * len(ar)
+        n = max(n_left, len(right))
+        # на новую страницу — только если тут не влезает даже начало «Дано» (место не пропадает)
+        need = min(n, n_left + 1, 4)
+        if self.row > 0 and need > len(self.rows) - self.row and need <= len(self.rows):
+            self._new_page()
+
+        seg = None
+
+        def flush():
+            if not seg or not seg["rows"]:
+                return
+            first, last = seg["rows"][0], seg["rows"][-1]
+            lim = (min(r["clip_l"] for r in seg["rows"]), max(r["clip_r"] for r in seg["rows"]))
+            x = seg["x"]
+            ya = first["top"] + row_offset(first, x) - 0.1 * self.pitch
+            yb = last["bottom"] + row_offset(last, x) + 0.05 * self.pitch
+            self._pen_line(x, ya, x + self.rng.uniform(-0.3, 0.3) * pad * 0.3, yb, lim)
+            if seg["hline"] is not None:
+                y, x0 = seg["hline"]
+                self._pen_line(x0, y, x, y + self.rng.uniform(-0.05, 0.05) * self.pitch, lim)
+
+        for i in range(n):
+            if i:
+                if self.row + 1 >= len(self.rows):
+                    flush()
+                    seg = None
+                self._next_row()
+            R = self.R
+            xa = R["left"] + wd                  # где линия между «Дано» и «Розв'язок»
+            if i < n_left and seg is None:       # начало задачи или «Дано» перешло на новую страницу
+                seg = {"rows": [], "x": xa, "hline": None}
+            if i < n_left:
+                top = None
+                if i == line_after and seg["hline"] is not None:
+                    top = seg["hline"][0] + 0.04 * self.pitch    # «p – ?» не задевает черту
+                if left[i]:
+                    with self._size(small):
+                        self._draw_words(left[i], R["left"] + lind[i], xa - pad, top)
+            if i < len(right) and right[i]:
+                x0 = xa + pad if i < n_left else R["left"]
+                self._draw_words(right[i], x0 + indents[i], R["right"])
+            if i < n_left:
+                seg["rows"].append(R)
+                if i == line_after - 1:
+                    y = R["base"] + row_offset(R, xa) + 0.5 * self.pitch
+                    seg["hline"] = (y, R["left"] - 0.4 * xh)
+                if i == n_left - 1:              # «Дано» кончилось — линию дальше не ведём
+                    flush()
+                    seg = None
+        flush()
+        self.line_empty = False
+
     # ---------- отрисовка ----------
     def _draw_items(self, items):
         xs, width = self._layout(items)
@@ -399,11 +689,13 @@ class Composer:
         self._blend(a, x0, y0)
         return k
 
-    def _blend(self, a, x0, y0):
-        """«Умножение», как ручка на бумаге. За красную линию чернила не попадают никогда."""
+    def _blend(self, a, x0, y0, lim=None):
+        """«Умножение», как ручка на бумаге. За красную линию чернила не попадают никогда.
+        lim — свои границы по x (для линий задачи), иначе — границы текущей строки."""
         H, W = self.canvas.shape[:2]
         h, w = a.shape
-        xa, xb = max(0, x0, int(math.ceil(self.R["clip_l"]))), min(W, x0 + w, int(self.R["clip_r"]))
+        cl, cr = lim or (self.R["clip_l"], self.R["clip_r"])
+        xa, xb = max(0, x0, int(math.ceil(cl))), min(W, x0 + w, int(cr))
         ya, yb = max(0, y0), min(H, y0 + h)
         if xa >= xb or ya >= yb:
             return
@@ -477,9 +769,7 @@ def render_text(text, font_dir, paper_path, out_dir, log=print, start_sheet=1, *
         red = f", красная линия {' и '.join(sides)} — текст за неё не заходит" if sides else ""
         log(f"«{s['name']}»: {kinds[s['info']['kind']]}, строк {len(s['rows'])}, шаг {s['pitch']:.0f} px{red}.")
 
-    text = text.replace("\r", "").replace("\t", " ").replace("…", "...")
-    for par in text.split("\n"):
-        comp.paragraph(par)
+    tasks.write(comp, text)      # абзацы и задачи «Дано | Розв'язок»
     # пустые страницы в конце (например, от пустых строк в конце текста) не сохраняем
     while len(comp.pages) > 1 and len(comp.pages) - 1 not in comp.used_pages:
         comp.pages.pop()
