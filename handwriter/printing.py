@@ -48,6 +48,7 @@ PRINT_DEFAULTS = dict(
     front_dx=0.0, front_dy=0.0, back_dx=0.0, back_dy=0.0,   # поправки по пробному листу, мм
     back_rot180=False,           # оборот печатается вверх ногами — переворачиваем заранее
     feed_rotate=True,            # двойной лист подаётся короткой стороной (205 × 330): влезает в A4-принтер
+    page_numbers=True,           # номер страницы внизу во внешнем углу (вашим почерком)
     ink_choice=1,                # номер цвета из INK_CHOICES (0 — цвет со скана / выбранный вручную)
 )
 
@@ -137,8 +138,16 @@ def page_sheet(spec, o, kind):
             n += 1
     if not rows:
         raise ValueError("На странице не помещается ни одной строки — проверьте размеры и отступы.")
+    # номер страницы: внизу, во внешнем углу — посреди полосы поля (или у края, если поля нет);
+    # не ближе 4.5 мм к краю листа: ближе принтер часто не печатает
+    if kind == "recto":
+        nx0, nx1 = (red + 2, W - 5) if red else (W - 20, W - 5)
+    else:
+        nx0, nx1 = (5, red - 2) if red else (5, 20)
+    num = dict(base=(H - max(4.5, 0.5 * float(spec["bottom"]))) * ppm, x0=nx0 * ppm, x1=nx1 * ppm,
+               clip_l=max(0.0, nx0 - 2) * ppm, clip_r=min(W, nx1 + 2) * ppm, outer="right" if kind == "recto" else "left")
     return {"name": kind, "kind": kind, "img": None, "info": None, "rows": rows, "pitch": pitch * ppm,
-            "shape": (int(round(H * ppm)), int(round(W * ppm)))}
+            "shape": (int(round(H * ppm)), int(round(W * ppm))), "num": num}
 
 
 # ---------------- PDF точно в миллиметрах ----------------
@@ -312,6 +321,9 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
     ink = pick_ink(spec, font.ink_rgb, o.get("ink_rgb"))
     recto, verso = page_sheet(spec, o, "recto"), page_sheet(spec, o, "verso")
     start = max(1, int(spec["start_page"])) - 1 if spec["fmt"] == "bifolio" else 0
+    if spec.get("page_numbers", True):
+        per = 4 * max(1, int(math.ceil(int(spec["notebook_sheets"]) / 2))) if spec["fmt"] == "bifolio" else 0
+        o["page_numbers"] = dict(offset=start, per=per)   # новая тетрадь — снова с 1
     log(f"Страница тетради: {spec['page_w']:g}×{spec['page_h']:g} мм, строк на странице "
         f"{len(recto['rows'])}, печать {spec['dpi']} dpi.")
 

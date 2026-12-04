@@ -392,6 +392,7 @@ class Composer:
         self.pencil_bgr = np.array(PENCIL_RGB, np.float32)[::-1] / 255.0
         self.pcanvas = None                          # карандаш (только при печати на тетрадь)
         self.pages, self.page_sheets, self.used_pages = [], [], set()
+        self._numbered = set()
         self._use_sheet(self.sheets[self.start])
         self._new_page()
 
@@ -401,8 +402,31 @@ class Composer:
         self.xh = self.o["size"] * self.pitch        # высота строчных букв на листе, px
         self.scale = self.xh / self.f.xheight        # шаблон -> лист
 
+    def _page_number(self):
+        """Номер страницы тетради внизу во внешнем углу, мельче текста, как пишут от руки."""
+        pn = self.o.get("page_numbers")
+        num = self.sheet.get("num")
+        if not pn or not num or not self.pages or len(self.pages) in self._numbered:
+            return
+        self._numbered.add(len(self.pages))
+        n = pn["offset"] + len(self.pages) - 1
+        label = str(n % pn["per"] + 1 if pn.get("per") else n + 1)
+        R0, x0, slope, used, traced = self.R, self.x, self.slope, set(self.used_pages), self._traced
+        with self._size(0.75):
+            items = self._word_items(label)
+            w = self._width(items)
+            self.R = dict(base=num["base"], top=num["base"] - 2.2 * self.xh, bottom=num["base"] + 0.6 * self.xh,
+                          left=num["x0"], right=num["x1"], clip_l=num["clip_l"], clip_r=num["clip_r"], curve=None)
+            room = num["x1"] - num["x0"] - w
+            # во внешнем углу, но не по линейке: чуть ближе или дальше от края
+            f = self.rng.uniform(0.55, 0.9) if num["outer"] == "right" else self.rng.uniform(0.1, 0.45)
+            self.x, self.slope, self._traced = num["x0"] + max(0.0, room) * f, self.rng.uniform(-0.02, 0.02), False
+            self._draw_items(items)
+        self.R, self.x, self.slope, self.used_pages, self._traced = R0, x0, slope, used, traced
+
     def finish(self):
         """Упаковывает последнюю страницу (если задан packer)."""
+        self._page_number()
         if self.packer and self.pages and isinstance(self.pages[-1], np.ndarray):
             self.pages[-1] = self.packer(self.pages[-1], self.pcanvas)
             self.pcanvas = None

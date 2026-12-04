@@ -425,6 +425,9 @@ class App(tk.Tk):
             ttk.Label(g, text=label).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=4, pady=1)
             ttk.Spinbox(g, from_=lo, to=hi, increment=step, textvariable=v, width=7).grid(
                 row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(4, 24))
+        v = self.pv["page_numbers"] = tk.BooleanVar(value=bool(self.ps.get("page_numbers", True)))
+        ttk.Checkbutton(box, text="Номера страниц внизу во внешнем углу (вашим почерком; у двойных — 1…"
+                                  "число страниц тетради)", variable=v).pack(anchor="w", pady=(4, 0))
         ttk.Label(box, text="Ширина — одной страницы (у двойного листа — половина). Поле: от внешнего края страницы "
                             "до красной линии,\n0 — если красной линии нет. Листов в тетради — число с обложки "
                             "(12, 18, 24, 48…).", foreground="#666", justify="left").pack(anchor="w", pady=(4, 0))
@@ -487,6 +490,7 @@ class App(tk.Tk):
             messagebox.showwarning("Печать", "В размерах тетради должны быть числа (дробная часть через точку).")
             return None
         s["back_rot180"] = bool(s["back_rot180"])
+        s["page_numbers"] = bool(s.get("page_numbers", True))
         self.ps = s
         save_settings(PRINT_CFG, s)
         return s
