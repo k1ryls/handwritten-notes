@@ -42,7 +42,7 @@ PRINT_DEFAULTS = dict(
     line_step=8.0,               # шаг линеек, мм (тетрадь в линейку)
     margin=20.0,                 # от внешнего края страницы до красной линии, мм (0 — поля нет)
     inner=8.0, top=12.0, bottom=8.0,   # отступы текста: от корешка, сверху, снизу, мм
-    notebook_sheets=12,          # листов в тетради (как на обложке) — для двойных листов
+    notebook_sheets=0,           # листов в тетради для двойных листов; 0 — столько, сколько нужно конспекту
     start_page=1,                # с какой страницы тетради начать — для двойных листов
     dpi=600,
     front_dx=0.0, front_dy=0.0, back_dx=0.0, back_dy=0.0,   # поправки по пробному листу, мм
@@ -321,8 +321,9 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
     ink = pick_ink(spec, font.ink_rgb, o.get("ink_rgb"))
     recto, verso = page_sheet(spec, o, "recto"), page_sheet(spec, o, "verso")
     start = max(1, int(spec["start_page"])) - 1 if spec["fmt"] == "bifolio" else 0
+    auto = spec["fmt"] == "bifolio" and int(spec["notebook_sheets"]) <= 0   # 0 — тетрадь под размер конспекта
     if spec.get("page_numbers", True):
-        per = 4 * max(1, int(math.ceil(int(spec["notebook_sheets"]) / 2))) if spec["fmt"] == "bifolio" else 0
+        per = 4 * max(1, int(math.ceil(int(spec["notebook_sheets"]) / 2))) if spec["fmt"] == "bifolio" and not auto else 0
         o["page_numbers"] = dict(offset=start, per=per)   # новая тетрадь — снова с 1
     log(f"Страница тетради: {spec['page_w']:g}×{spec['page_h']:g} мм, строк на странице "
         f"{len(recto['rows'])}, печать {spec['dpi']} dpi.")
@@ -335,6 +336,12 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
     if not comp.used_pages:
         raise ValueError("Нечего печатать: в тексте нет ни одного символа из почерка.")
     pages = {start + i: p for i, p in enumerate(comp.pages)}
+    if auto:
+        # столько двойных листов, сколько нужно конспекту: каждая половина листа — страница конспекта
+        n_bif = max(1, math.ceil((start + len(comp.pages)) / 4))
+        spec = dict(spec, notebook_sheets=2 * n_bif)
+        log(f"Под конспект: {n_bif} двойных листов ({4 * n_bif} страниц, исписано {start + len(comp.pages)}). "
+            f"Сложите их стопкой в тетрадь и скрепите.")
     blank = {"recto": np.zeros(recto["shape"], np.uint8), "verso": np.zeros(verso["shape"], np.uint8)}
 
     def page_img(p):
@@ -378,7 +385,8 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
     if nb:
         log("На печать: " + "; ".join(f"{n} — стр. {'/'.join(str(p + 1) for p in fr)} и "
                                       f"{'/'.join(str(p + 1) for p in bk)}" for n, fr, bk in sides))
-        log(f"Следующий конспект в этой тетради начните со страницы № {last + 1}.")
+        if not auto:
+            log(f"Следующий конспект в этой тетради начните со страницы № {last + 1}.")
     if font.missing:
         log("Нет в почерке (пропущены): " + " ".join(sorted(font.missing)))
     _write_howto(os.path.join(out_dir, "КАК_ПЕЧАТАТЬ.txt"), spec, sides, *_feed(np.zeros((1, 1)), spec, w_mm, h_mm)[1:])
