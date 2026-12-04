@@ -471,7 +471,7 @@ class Composer:
             vs = self.f.variants(ch)
             if not vs:
                 continue
-            g = self.rng.choice([v for v in vs if v is not prev] or vs)
+            g = self._pick(vs, prev)
             k = size * (1 + self.rng.uniform(-1, 1) * 0.04 * j)
             items.append((g, k, gap * (1 + self.rng.uniform(-0.4, 0.4) * j)))
             prev = g
@@ -570,6 +570,18 @@ class Composer:
             return bbox
         adv = float(np.max(ra[ok] * ka - lb[ok] * kb)) + gap
         return min(bbox, max(adv, 0.3 * ga["w"] * ka))
+
+    def _pick(self, vs, prev):
+        """Вариант буквы: не тот же, что только что, и с частотой из настройки «Частота вариантов»
+        (например «5 5 1 5 5» — третий, обведённый, вариант встречается в 5 раз реже)."""
+        cand = [v for v in vs if v is not prev] or vs
+        vw = self.o.get("variant_weights")
+        if not vw:
+            return self.rng.choice(cand)
+        w = [vw[v["variant"]] if v.get("variant", -1) in range(len(vw)) else 1.0 for v in cand]
+        if sum(w) <= 0:
+            return self.rng.choice(cand)
+        return self.rng.choices(cand, weights=w)[0]
 
     def _frac_w(self, f):
         wb = max(self._width(f.num), self._width(f.den)) + 0.3 * self.xh
@@ -1089,9 +1101,21 @@ class Composer:
 
 
 DEFAULTS = dict(size=0.36, letter_spacing=-0.03, word_spacing=1.1, indent=2.0, jitter=1.0, mistakes=1.0, drift=1.0, task_lines="pencil",
+                variant_weights=None,   # частота вариантов 1, 2, 3… каждой буквы; None — поровну
                 descender=0.32, baseline_lift=0.0, cells_per_line=2, pitch_px=0, top_px=0,
                 left_px=0, right_px=0, ink_rgb=None, seed=None)
 MIN_PAPER_W = 2000     # маленькие фото листа увеличиваем, иначе буквы выходят «квадратными»
+
+
+def parse_weights(text):
+    """«5 5 1 5 5» -> [5.0, 5.0, 1.0, 5.0, 5.0]; пусто -> None (все варианты поровну)."""
+    parts = re.split(r"[\s,;]+", (text or "").strip())
+    if not parts or parts == [""]:
+        return None
+    w = [float(x.replace(",", ".")) for x in parts]
+    if any(x < 0 for x in w):
+        raise ValueError("частота не может быть отрицательной")
+    return w
 
 
 def read_text(path):

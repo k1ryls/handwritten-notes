@@ -8,7 +8,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from handwriter.extract import extract_font
 from handwriter.printing import (INK_CHOICES, apply_readings, load_settings, make_test_sheet, render_print,
                                  save_settings)
-from handwriter.render import list_sheets, read_text, render_text
+from handwriter.render import list_sheets, parse_weights, read_text, render_text
 from handwriter.template import CHARSETS, DEFAULT_SETS, append_template, generate_template
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -100,8 +100,8 @@ class App(tk.Tk):
         f = ttk.Frame(nb, padding=12)
         ttk.Label(f, text="Распечатайте шаблон, впишите каждый символ своей ручкой и сфотографируйте листы.\n"
                           "Чем больше вариантов каждой буквы, тем живее получится текст.\n"
-                          "Совет: один из вариантов каждой буквы обведите ещё раз (как «наведённую» букву) —\n"
-                          "в конспекте такие буквы будут попадаться, как в настоящей тетради.",
+                          "Совет: 3-й вариант каждой буквы обведите ещё раз (как «наведённую» букву) —\n"
+                          "в конспекте он будет попадаться реже других (настройка «Частота вариантов букв», вкладка 3).",
                   justify="left").pack(anchor="w")
         self.sets = {}
         box = ttk.LabelFrame(f, text="Какие символы", padding=8)
@@ -114,7 +114,7 @@ class App(tk.Tk):
         row.pack(fill="x", pady=4)
         ttk.Label(row, text="Вариантов каждого символа:").pack(side="left")
         self.variants = tk.IntVar(value=3)
-        ttk.Spinbox(row, from_=1, to=4, textvariable=self.variants, width=4).pack(side="left", padx=5)
+        ttk.Spinbox(row, from_=1, to=5, textvariable=self.variants, width=4).pack(side="left", padx=5)
         row2 = ttk.Frame(f)
         row2.pack(fill="x", pady=4)
         ttk.Label(row2, text="Свои доп. символы (например  ∑√≈°±):").pack(side="left")
@@ -258,6 +258,14 @@ class App(tk.Tk):
         self.pencil_lines = tk.BooleanVar(value=True)
         ttk.Checkbutton(g, text="Линии в задачах — карандашом (иначе ручкой)", variable=self.pencil_lines).grid(
             row=len(spec) // 2 + 1, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(g, text="Частота вариантов букв 1, 2, 3…").grid(
+            row=len(spec) // 2 + 2, column=0, sticky="w", padx=4, pady=(4, 0))
+        self.variant_weights = tk.StringVar(value="5 5 1 5 5")
+        ttk.Entry(g, textvariable=self.variant_weights, width=16).grid(
+            row=len(spec) // 2 + 2, column=1, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(g, text="«5 5 1 5 5» — 3-й (обведённый) вариант в 5 раз реже; 0 — не брать; пусто — поровну",
+                  foreground="#666").grid(row=len(spec) // 2 + 2, column=2, columnspan=2, sticky="w", padx=4,
+                                          pady=(4, 0))
         r = ttk.Frame(f)
         r.pack(fill="x")
         self.ink_btn = ttk.Button(r, text="Цвет чернил: как на скане", command=self.pick_ink)
@@ -334,6 +342,11 @@ class App(tk.Tk):
             messagebox.showwarning("Конспект", "В настройках должны быть числа (дробная часть через точку).")
             return None
         o["cells_per_line"] = int(o["cells_per_line"])
+        try:
+            o["variant_weights"] = parse_weights(self.variant_weights.get())
+        except ValueError:
+            messagebox.showwarning("Конспект", "«Частота вариантов букв» — числа через пробел, например 5 5 1 5 5.")
+            return None
         o["task_lines"] = "pencil" if self.pencil_lines.get() else "pen"
         o["ink_rgb"] = self.ink
         return o
