@@ -216,9 +216,23 @@ def frame_like(vals, x, y, cw, ch, W, H, band=3):
     вдоль него больше чем на половину стороны. Настоящие штрихи ручки — с ядром ≈ 1.0."""
     if np.percentile(vals, 95) >= 0.92:
         return False
+    if (cw <= 8 and ch >= 0.5 * H) or (ch <= 8 and cw >= 0.5 * W):
+        return True                       # длинная бледная тонкая линия — рамка, даже не у края
     at_lr = x <= band or x + cw >= W - band
     at_tb = y <= band or y + ch >= H - band
     return (at_lr and ch >= 0.5 * H) or (at_tb and cw >= 0.5 * W)
+
+
+def thin_edge(x, y, cw, ch, area, W, H, band=3):
+    """Кусочек рамки (часто пунктир после скана): тоньше штриха ручки (≤ 5 px), вытянут вдоль
+    края вырезки и прижат к нему; или крошка у самого края."""
+    at_lr = x <= band or x + cw >= W - band
+    at_tb = y <= band or y + ch >= H - band
+    if area < 15 and (at_lr or at_tb):
+        return True
+    if ch >= cw:
+        return cw <= 5 and ch >= 4 * cw and at_lr
+    return ch <= 5 and cw >= 4 * ch and at_tb
 
 
 def clean_alpha(a, edges, crop_w, crop_h, v_frac=0.3, single=False):

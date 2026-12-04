@@ -220,6 +220,21 @@ def pretty(s):
     return s
 
 
+def prose_math(s):
+    """Формулы в обычном тексте конспекта пишутся так же, как в задачах: «F / S» и «(v1 + v2)/2»
+    становятся дробью столбиком, «*» — точкой, v1 — v₁."""
+    if not s:
+        return s
+    # « - » между словами — это тире, а не минус
+    s = re.sub(r"(?<=[а-яёіїєґА-ЯЁІЇЄҐ,]) - (?=\S)", " — ", s)
+    if not s or "/" not in s and "*" not in s and not re.search(r"[A-Za-zΑ-ω]\d", s):
+        return s
+    s = re.sub(r"(?<=\S) +/ +(?=\S)", "/", s)
+    # скобки рядом с «/» — одним словом, чтобы вся скобка стала числителем или знаменателем
+    s = re.sub(r"\([^()]*\)(?=/)|(?<=/)\([^()]*\)", lambda m: re.sub(r"\s+", "", m.group(0)), s)
+    return pretty(s)
+
+
 def parse(text):
     """Текст конспекта -> список: ("par", строка) или ("task", Task). Числа в {} уже посчитаны."""
     items, task, state = [], None, None
@@ -314,6 +329,7 @@ def write(comp, text):
         if kind == "task":
             comp.task(x)
         else:
+            x = prose_math(x)
             # «Задача 3. Умова…» в тетради пишут как «№3» — отдельной строкой или прямо перед умовою
             m = re.match(r"^\s*(?:Задача|Задание|Завдання)\s*№?\s*(\d+)\s*[.:)]?\s+(.*)$", x, re.S)
             if m and comp.rng.random() < 0.5:

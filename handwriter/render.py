@@ -12,7 +12,7 @@ from PIL import Image
 
 from . import symbols, tasks
 from .extract import (INSET, SINGLE_STROKE, clean_alpha, expand_pdfs, frame_like, imread_any,
-                      imwrite_any, trim)
+                      imwrite_any, thin_edge, trim)
 from .paper import auto_orient, detect_lines, plan_rows, preview_rows, row_offset
 
 # Буквы без выносных элементов — по ним меряем высоту строчных (x-height) почерка.
@@ -59,6 +59,17 @@ STRUCK = "\x02"            # метка зачёркнутого слова в �
 PENCIL_RGB = (70, 70, 78)  # графит простого карандаша
 UNDER1, UNDER2 = "\x03", "\x04"   # метки подчёркнутого слова (одной и двумя чертами)
 MARKS = STRUCK + UNDER1 + UNDER2
+# единицы измерения: «кг/м³», «м/с²», «км/год» пишут строкой, а «m/V», «F₁/S₁» — дробью
+UNITS = set("""мм см дм м км г кг т мг с хв год ч мин сут л мл Н кН МН Па кПа МПа ГПа Дж кДж МДж
+Вт кВт МВт В кВ мВ А мА Ом кОм Кл Гц кГц МГц Ф Тл Вб Гн К моль рад °С °C % об""".split())
+
+
+def is_unit(word):
+    """Слово — единица или сочетание единиц: «кг/м³», «Н·м», «м/с²»."""
+    parts = re.split(r"[/·]", re.sub(r"[.,;:)]+$", "", word.lstrip("(")))
+    return all(re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+$", "", p) in UNITS for p in parts)
+
+
 FRAC_PART = r"(?:\([^()]*\)|[^/()\s=·]+(?:·[^/()\s=·]+)*)"
 FRAC = re.compile(rf"^({FRAC_PART})/(\([^()]*\)|[^/()\s=·]+)((?:·\S*)?[.,;:]?)$")
 CYR_WORD = re.compile(r"[а-яёіїєґА-ЯЁІЇЄҐ]{3,}")
@@ -152,7 +163,7 @@ class HandFont:
             if not os.path.exists(path):      # букву удалили вручную — пропускаем
                 continue
             a = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE).astype(np.float32) / 255.0
-            g = self._strip_frame(dict(g, img=a))
+            g = self._strip_frame(dict(g, img=a), meta.get("crop_top"))
             if g is None:
                 continue
             if g.get("clean", 0) < 2 and geo:
@@ -175,15 +186,28 @@ class HandFont:
                                  symbols.synth("‐", self.xheight, self.stroke_w, self.ink_alpha)]
 
     @staticmethod
-    def _strip_frame(g):
-        """Убирает бледный остаток рамки клетки, если он попал в букву (у «/» выходило «Т»)."""
+    def _strip_frame(g, crop_top=None):
+        """Убирает из буквы то, что не писали рукой: бледную рамку клетки (у «/» выходило «Т»),
+        печатные подписи шаблона в верхних углах, соринки вдали от буквы."""
         a = g["img"]
         n, lab, st, _ = cv2.connectedComponentsWithStats((a > 0.15).astype(np.uint8), connectivity=8)
         if n <= 2:
             return g
         H, W = a.shape
+        bi = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+        big = st[bi, cv2.CC_STAT_AREA]
+        bx, by, bw, bh = st[bi][:4]
+
+        def gap(i):            # расстояние от кусочка до самой буквы (по рамкам), px
+            x, y, w, h = st[i][:4]
+            return max(bx - (x + w), x - (bx + bw), by - (y + h), y - (by + bh), 0)
         drop = [i for i in range(1, n)
-                if frame_like(a[lab == i], *st[i][:4], W, H)]
+                if frame_like(a[lab == i], *st[i][:4], W, H)
+                or (st[i, cv2.CC_STAT_AREA] * 3 <= big and thin_edge(*st[i][:5], W, H))
+                or (st[i, cv2.CC_STAT_AREA] * 10 <= big and gap(i) > 40)    # соринка вдали от буквы
+                or (crop_top is not None and st[i, cv2.CC_STAT_AREA] * 3 <= big     # подпись клетки:
+                    and g["top"] + st[i, cv2.CC_STAT_TOP] <= crop_top + 45           # в самом верху,
+                    and (st[i, 0] + st[i, 2] <= bx or st[i, 0] >= bx + bw))]          # сбоку от буквы
         if not drop or len(drop) == n - 1:
             return g
         a = a * ~np.isin(lab, drop)
@@ -426,7 +450,7 @@ class Composer:
         struck = word.startswith(STRUCK)
         under = 1 if word.startswith(UNDER1) else 2 if word.startswith(UNDER2) else 0
         word = word.lstrip(MARKS)
-        unit = UNIT_WORD.match(word) and not re.search("[₀-₉]", word)   # «кг/м³» — строкой, «F₁/S₁» — дробью
+        unit = is_unit(word)                     # «кг/м³» — строкой, «m/V», «F₁/S₁» — дробью
         m = FRAC.match(word) if self._frac_ok and not unit else None
         if m and not CYR_WORD.search(m.group(1) + m.group(2)):
             f = Frac(self._word_items(m.group(1).strip("()") if m.group(1).startswith("(") and
