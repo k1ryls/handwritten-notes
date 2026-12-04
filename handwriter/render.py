@@ -48,6 +48,47 @@ class Tight(list):
     """Слово, перед которым в строке узкий пробел (см. TIGHT)."""
 
 
+class Struck(list):
+    """Зачёркнутое слово (ошибка, которую «рука» заметила и зачеркнула)."""
+
+
+STRUCK = "\x02"            # метка зачёркнутого слова в тексте
+PENCIL_RGB = (70, 70, 78)  # графит простого карандаша
+UNDER1, UNDER2 = "\x03", "\x04"   # метки подчёркнутого слова (одной и двумя чертами)
+MARKS = STRUCK + UNDER1 + UNDER2
+FRAC_PART = r"(?:\([^()]*\)|[^/()\s=·]+(?:·[^/()\s=·]+)*)"
+FRAC = re.compile(rf"^({FRAC_PART})/(\([^()]*\)|[^/()\s=·]+)((?:·\S*)?[.,;:]?)$")
+CYR_WORD = re.compile(r"[а-яёіїєґА-ЯЁІЇЄҐ]{3,}")
+
+
+class Marked(list):
+    """Слово с пометкой (подчёркнуто)."""
+
+
+class Frac(list):
+    """Дробь столбиком: числитель над чертой, знаменатель под ней, потом хвост («·H», «.»)."""
+
+
+def underline_marks(words):
+    """«_слово_» и «_несколько слов_» — подчеркнуть, «__…__» — двумя чертами."""
+    out, on = [], 0
+    for w in words:
+        if not on and w.startswith("__") and len(w) > 2:
+            on, w = 2, w[2:]
+        elif not on and w.startswith("_") and len(w) > 1:
+            on, w = 1, w[1:]
+        cur, m = on, re.match(r"^(.*?[^_])(__?)([.,;:!?»)]*)$", w)
+        if on and m:
+            w, on = m.group(1) + m.group(3), 0
+        out.append(((UNDER1 if cur == 1 else UNDER2) + w) if cur else w)
+    return out
+WORD_CORE = re.compile(r"^([^\W\d_]{4,})([.,;:!?»)]*)$")
+# какую букву по ошибке пишут вместо какой (похожие по начертанию или по звуку)
+SIMILAR = {"а": "о", "о": "а", "е": "и", "и": "ен", "н": "и", "т": "п", "п": "т", "л": "м", "м": "л",
+           "с": "е", "і": "и", "р": "н", "к": "х", "в": "б", "б": "в", "д": "б", "з": "э", "ш": "щ",
+           "щ": "ш", "у": "ц", "я": "а", "ц": "у", "ч": "у", "ж": "з", "a": "o", "o": "a", "e": "i"}
+
+
 def _break_points(word):
     """Где можно перенести слитную формулу (после знака): сначала после «=», потом вне скобок,
     потом где угодно; в каждой группе — с конца, чтобы на строке уместилось побольше."""
@@ -274,6 +315,11 @@ class Composer:
         (печать на настоящую тетрадь: строки уже размечены в мм, рисуем только чернила).
         packer(canvas) — чем заменить готовую страницу в self.pages (экономия памяти)."""
         self.f, self.o, self.rng, self.packer = font, opts, rng, packer
+        # «рука»: размер, наклон, нажим, плотность и отступ слева медленно гуляют по тексту
+        self.hand = dict(size=0.0, gap=0.0, slant=0.0, ink=0.0, margin=0.0)
+        self._since_mistake = 10
+        self._traced = False
+        self._frac_ok = True
         if isinstance(papers, np.ndarray):
             papers = [("лист", papers, 1.0)]
         self.sheets = []
@@ -291,6 +337,8 @@ class Composer:
             self.sheets.append({"name": name, "img": img, "info": info, "rows": rows, "pitch": pitch})
         self.start = start % len(self.sheets)
         self.ink = np.array(opts["ink_rgb"] or font.ink_rgb, np.float32)[::-1] / 255.0  # BGR
+        self.pencil_bgr = np.array(PENCIL_RGB, np.float32)[::-1] / 255.0
+        self.pcanvas = None                          # карандаш (только при печати на тетрадь)
         self.pages, self.page_sheets, self.used_pages = [], [], set()
         self._use_sheet(self.sheets[self.start])
         self._new_page()
@@ -304,7 +352,8 @@ class Composer:
     def finish(self):
         """Упаковывает последнюю страницу (если задан packer)."""
         if self.packer and self.pages and isinstance(self.pages[-1], np.ndarray):
-            self.pages[-1] = self.packer(self.pages[-1])
+            self.pages[-1] = self.packer(self.pages[-1], self.pcanvas)
+            self.pcanvas = None
 
     # ---------- раскладка ----------
     def _new_page(self):
@@ -314,6 +363,7 @@ class Composer:
             self.canvas = self.paper.astype(np.float32) / 255.0
         else:   # печать на настоящий лист: холст — только «сколько чернил» в каждой точке (0…1)
             self.canvas = np.zeros(self.sheet["shape"], np.float32)
+        self.pcanvas = None
         self.pages.append(self.canvas)
         self.page_sheets.append(self.sheet)
         self.row = -1
@@ -326,26 +376,129 @@ class Composer:
             return
         j = self.o["jitter"]
         self.R = self.rows[self.row]
-        self.x = self.R["left"] + self.rng.uniform(0, 0.15) * self.xh * j
-        self.slope = self.rng.uniform(-1, 1) * 0.004 * j
+        # строки начинаются не по линейке: край текста слева плавно «гуляет»
+        m = self._drift("margin", 0.8, 0.07)
+        self.x = self.R["left"] + max(0.0, 0.07 + m + self.rng.uniform(0, 0.06)) * self.xh * j
+        # строки чуть «ползут» вверх к концу, как у живой руки
+        self.slope = (self.rng.uniform(-1, 1) * 0.004 - 0.003 * self.o.get("drift", 1.0)) * j
         self.wave = (self.rng.uniform(0, 6.28), self.rng.uniform(0.5, 1.5))
         self.line_empty = True
+
+    def _drift(self, key, rho, sigma):
+        """Медленно меняющаяся черта почерка (случайное блуждание, которое тянется к нулю)."""
+        d = self.o.get("drift", 1.0)
+        v = rho * self.hand[key] + math.sqrt(1 - rho * rho) * sigma * d * self.rng.gauss(0, 1)
+        self.hand[key] = max(-2.5 * sigma * d, min(2.5 * sigma * d, v)) if d > 0 else 0.0
+        return self.hand[key]
 
     def _word_items(self, word):
         """Для каждой буквы заранее выбираем вариант, размер и отступ — чтобы ширина считалась точно.
         Размер и отступ хранятся относительно строки: слово, перешедшее на другой лист,
         само подстраивается под его линейку."""
+        struck = word.startswith(STRUCK)
+        under = 1 if word.startswith(UNDER1) else 2 if word.startswith(UNDER2) else 0
+        word = word.lstrip(MARKS)
+        unit = UNIT_WORD.match(word) and not re.search("[₀-₉]", word)   # «кг/м³» — строкой, «F₁/S₁» — дробью
+        m = FRAC.match(word) if self._frac_ok and not unit else None
+        if m and not CYR_WORD.search(m.group(1) + m.group(2)):
+            f = Frac(self._word_items(m.group(1).strip("()") if m.group(1).startswith("(") and
+                                      m.group(1).endswith(")") else m.group(1)))
+            f.num = [(g, k * 0.62, gap * 0.62) for g, k, gap in f]
+            f.den = [(g, k * 0.62, gap * 0.62) for g, k, gap in self._word_items(m.group(2).strip("()"))]
+            f.tail = self._word_items(m.group(3)) if m.group(3) else []
+            f.under = under
+            return f
+        # от слова к слову почерк чуть меняется: то крупнее, то мельче, то теснее
+        size = 1 + self._drift("size", 0.93, 0.05)
+        dgap = self._drift("gap", 0.93, 0.03)
+        self._drift("slant", 0.95, 0.045)
+        self._drift("ink", 0.9, 0.06)
         items, prev = [], None
-        j, gap = self.o["jitter"], KERN_GAP + self.o["letter_spacing"]
+        j, gap = self.o["jitter"], KERN_GAP + self.o["letter_spacing"] + dgap
         for ch in word:
             vs = self.f.variants(ch)
             if not vs:
                 continue
             g = self.rng.choice([v for v in vs if v is not prev] or vs)
-            k = 1 + self.rng.uniform(-1, 1) * 0.04 * j
+            k = size * (1 + self.rng.uniform(-1, 1) * 0.04 * j)
             items.append((g, k, gap * (1 + self.rng.uniform(-0.4, 0.4) * j)))
             prev = g
+        if struck and items:
+            return Struck(items)
+        if under and items:
+            items = Marked(items)
+            items.under = under
         return items
+
+    # ---------- случайные ошибки с зачёркиванием ----------
+    def _add_mistakes(self, words):
+        """Иногда «рука» ошибается: перед словом вставляется зачёркнутая ошибка.
+        Формулы, числа и короткие слова не трогаем; первое слово абзаца тоже."""
+        rate = self.o.get("mistakes", 0) or 0
+        if rate <= 0:
+            return words
+        # в среднем rate ошибок на 100 слов, но не подряд: после ошибки пауза ≈ треть интервала;
+        # подходит примерно 60 % слов (без формул, чисел и коротких)
+        interval = 100.0 / rate
+        gap = 0.35 * interval
+        p = min(1.0, 1.0 / (0.6 * (interval - gap)))
+        out = []
+        for i, w in enumerate(words):
+            self._since_mistake += 1
+            m = WORD_CORE.match(w)
+            if i and m and self._since_mistake > gap and self.rng.random() < p:
+                frag = self._mistake(m.group(1), words[i + 1] if i + 1 < len(words) else "")
+                if frag and all(self.f.variants(c) for c in frag):
+                    out.append(STRUCK + frag)
+                    self._since_mistake = 0
+            out.append(w)
+        return out
+
+    def _mistake(self, core, nxt):
+        """Какую ошибку сделать в слове core: не дописал, опечатка или забежал вперёд."""
+        r, n = self.rng.random(), len(core)
+        if r < 0.45:                                         # начал, понял, что не то
+            return core[:self.rng.randint(2, max(2, n - 2))]
+        if r < 0.82:                                         # опечатка — заметил сразу
+            i = self.rng.randint(1, n - 2)
+            tail = core[i + 2:i + 2 + self.rng.randint(0, 2)]
+            if self.rng.random() < 0.45 and core[i].lower() != core[i + 1].lower():
+                return core[:i] + core[i + 1] + core[i] + tail        # переставил буквы
+            alts = [a for a in SIMILAR.get(core[i].lower(), "") if self.f.variants(a)]
+            if alts:
+                a = self.rng.choice(alts)
+                return core[:i] + (a.upper() if core[i].isupper() else a) + core[i + 1:i + 1 + len(tail)]
+            return core[:i + 1]
+        m = WORD_CORE.match(nxt) or re.match(r"^([^\W\d_]{3,})", nxt)   # написал следующее слово
+        return m.group(1)[:self.rng.randint(2, 3)] if m else core[:2]
+
+    def _strike(self, x0, x1):
+        """Зачёркивает написанное от x0 до x1: одной чертой, двумя или заштриховывает."""
+        R, xh = self.R, self.xh
+        lim = (R["clip_l"], R["clip_r"])
+
+        def y_at(x, h):                                      # h — высота над строкой, в xh
+            return R["base"] + row_offset(R, x) + self.slope * (x - R["left"]) - h * xh
+        a = x0 - self.rng.uniform(0.05, 0.25) * xh
+        b = x1 + self.rng.uniform(0.05, 0.3) * xh
+        r = self.rng.random()
+        if r < 0.6:                                          # одна черта, чуть наискось
+            self._pen_line(a, y_at(a, self.rng.uniform(0.3, 0.6)), b, y_at(b, self.rng.uniform(0.3, 0.65)), lim)
+        elif r < 0.85:                                       # две черты
+            for h in (self.rng.uniform(0.22, 0.38), self.rng.uniform(0.58, 0.75)):
+                self._pen_line(a, y_at(a, h + self.rng.uniform(-0.06, 0.06)),
+                               b, y_at(b, h + self.rng.uniform(-0.06, 0.06)), lim)
+        else:                                                # закрашено: туда-обратно частым зигзагом
+            n = max(4, int((b - a) / (0.14 * xh)))
+            pts = []
+            for rev in (False, True):
+                for i in (range(n, -1, -1) if rev else range(n + 1)):
+                    lo = (i + rev) % 2 == 0
+                    h = self.rng.uniform(0.0, 0.25) if lo else self.rng.uniform(0.65, 0.95)
+                    x = a + (b - a) * i / n + self.rng.uniform(-0.08, 0.08) * xh
+                    pts.append((x, y_at(x, h)))
+            for (xa, ya), (xb, yb) in zip(pts, pts[1:]):
+                self._pen_line(xa, ya, xb, yb, lim)
 
     def _abs(self, items):
         """Относительные размеры букв -> пиксели текущего листа."""
@@ -366,8 +519,14 @@ class Composer:
         adv = float(np.max(ra[ok] * ka - lb[ok] * kb)) + gap
         return min(bbox, max(adv, 0.3 * ga["w"] * ka))
 
+    def _frac_w(self, f):
+        wb = max(self._width(f.num), self._width(f.den)) + 0.3 * self.xh
+        return wb, wb + (self._width(f.tail) + 0.08 * self.xh if f.tail else 0.0)
+
     def _layout(self, items):
         """x каждой буквы слова относительно его начала и полная ширина слова."""
+        if isinstance(items, Frac):
+            return [0.0], self._frac_w(items)[1]
         items = self._abs(items)
         xs = [0.0]
         for a, b in zip(items, items[1:]):
@@ -378,7 +537,7 @@ class Composer:
     def _width(self, items):
         return self._layout(items)[1]
 
-    def paragraph(self, text):
+    def paragraph(self, text, indent=True):
         if not text.strip():
             if not self.line_empty:
                 self._next_row()
@@ -386,15 +545,36 @@ class Composer:
             return
         if not self.line_empty:
             self._next_row()
-        self.x += self.o["indent"] * self.xh
-        for word in text.split():
+        if indent:
+            self.x += self.o["indent"] * self.xh
+        words = text.split()
+        # «Термін — це …»: термин часто подчёркивают
+        d = re.match(r"^(\S+(?:\s+\S+){0,3})\s+[—–-]\s+(?:це|это)\b", text.strip())
+        if d and "_" not in text and self.rng.random() < 0.5:
+            k = len(d.group(1).split())
+            words = ["_" + words[0]] + words[1:k] if k > 1 else words[:1]
+            words[k - 1] = (words[k - 1] if k > 1 else "_" + words[0].lstrip("_")) + "_"
+            words += text.split()[k:]
+        words = underline_marks(words)
+        if len(words) >= 6 and re.search(r"[.!?:;]", text):    # в заголовках не ошибаемся
+            words = self._add_mistakes(words)
+        for word in words:
             items = self._word_items(word)
             if not items:
                 continue
-            if not self.line_empty and self.x + self._width(items) > self.R["right"]:
-                self._next_row()
+            w = self._width(items)
+            if not self.line_empty and self.x + w > self.R["right"]:
+                # у поля слово часто не переносят, а «впихивают» — буквы теснее и мельче
+                room = self.R["clip_r"] - 0.2 * self.xh - self.x
+                if (type(items) is list and room / w >= 0.8 and self.rng.random() < 0.45
+                        * self.o.get("drift", 1.0)):
+                    f = room / w
+                    items = [(g, k * f, gap * f) for g, k, gap in items]
+                else:
+                    self._next_row()
             # слово длиннее строки — режем с переносом
-            while self.x + self._width(items) > self.R["right"] and len(items) > 1:
+            while (self.x + self._width(items) > self.R["clip_r"] - 0.2 * self.xh and len(items) > 1
+                   and not isinstance(items, Frac)):
                 hy = self._word_items("-")
                 n = len(items) - 1
                 while n > 1 and self.x + self._width(items[:n] + hy) > self.R["right"]:
@@ -439,8 +619,9 @@ class Composer:
             items = self._word_items(word)
             if not items:
                 continue
-            prev = chunks[-1][-1][0] if chunks else ""
-            if chunks and (word in REL_SIGNS or (NUM_WORD.match(prev) and UNIT_WORD.match(word))
+            prev = chunks[-1][-1][0].lstrip(MARKS) if chunks else ""
+            bare = word.lstrip(MARKS)
+            if chunks and (bare in REL_SIGNS or (NUM_WORD.match(prev) and UNIT_WORD.match(bare))
                            or (len(chunks[-1]) == 1 and STEP_WORD.match(prev))):
                 chunks[-1].append((word, items))
             else:
@@ -453,7 +634,7 @@ class Composer:
                 rows.append(cur)                         # кусок целиком на следующую строку
                 cur, cur_w = [], 0.0
             for j, ((word, items), w) in enumerate(zip(ch, wch)):
-                tight = bool(j) or prev in REL_SIGNS
+                tight = (bool(j) or prev in REL_SIGNS) and not word.startswith(STRUCK)
                 gap = sp * (TIGHT if tight else 1.0)
                 prev = word
                 if cur and cur_w + gap + w > lim():
@@ -481,7 +662,11 @@ class Composer:
                     items = items[n:]
                     w = self._width(items)
                 cur_w = w if not cur else cur_w + gap + w
-                cur.append(Tight(items) if cur and tight else items)
+                if cur and tight and not isinstance(items, Frac):
+                    t_items = Tight(items)
+                    t_items.under = getattr(items, "under", 0)
+                    items = t_items
+                cur.append(items)
         if cur:
             rows.append(cur)
         return rows or [[]]
@@ -501,6 +686,55 @@ class Composer:
                 self.x += self.o["word_spacing"] * self.xh * f * (1 + self.rng.uniform(-0.2, 0.2) * j)
             self._draw_items(items)
         self.R = R0
+
+    def _hand_line(self, x0, y0, x1, y1, lim=None, tool=None, again=True):
+        """Линия от руки без линейки: чуть изогнута, нажим меняется, к концам тоньше.
+        Карандашом (по умолчанию в задачах) — серая, зернистая, светлее ручки."""
+        tool = tool or self.o.get("task_lines", "pencil")
+        pencil = tool == "pencil"
+        j, xh = self.o["jitter"], self.xh
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1:
+            return
+        n = max(8, int(L / (0.25 * xh)))
+        t = np.linspace(0, 1, n)
+        nx, ny = -(y1 - y0) / L, (x1 - x0) / L
+
+        def smooth(k):
+            v = np.array([self.rng.gauss(0, 1) for _ in range(n + 2 * k)])
+            return np.convolve(v, np.ones(2 * k + 1) / (2 * k + 1), "valid")[:n]
+        bend = self.rng.uniform(-1, 1) * min(0.3, 0.015 * L / xh) * xh * j        # рука ведёт дугой
+        cyc = self.rng.uniform(0.5, 1.4) * L / (9 * xh)                          # медленная «волна»
+        off = (bend * np.sin(np.pi * t)
+               + self.rng.uniform(0.015, 0.045) * xh * j * np.sin(2 * np.pi * cyc * t + self.rng.uniform(0, 6.3))
+               + smooth(3) * 0.03 * xh * j)
+        xs, ys = x0 + (x1 - x0) * t + nx * off, y0 + (y1 - y0) * t + ny * off
+        press = np.clip(0.8 + 0.5 * smooth(4), 0.45, 1.0)                        # нажим
+        d = t * L
+        press *= np.clip(np.minimum(d / (0.6 * xh), (L - d) / (0.4 * xh)), 0.25, 1.0) ** 0.6   # концы
+        sw = max(1.5, self.f.stroke_w * self.scale * (0.9 if pencil else 1.0) * self.rng.uniform(0.9, 1.08))
+        pad = int(math.ceil(sw * 2)) + 3
+        bx, by = int(math.floor(xs.min())) - pad, int(math.floor(ys.min())) - pad
+        w, h = int(math.ceil(xs.max())) + pad - bx, int(math.ceil(ys.max())) + pad - by
+        a = np.zeros((h, w), np.uint8)
+        P = np.stack([(xs - bx) * 8, (ys - by) * 8], axis=1).round().astype(np.int32)
+        for i in range(n - 1):
+            v = int(round(255 * (press[i] + press[i + 1]) / 2))
+            cv2.line(a, tuple(P[i]), tuple(P[i + 1]), v, int(round(sw)), cv2.LINE_AA, shift=3)
+        a = cv2.GaussianBlur(a.astype(np.float32) / 255.0, (0, 0), 0.6)
+        if pencil:      # графит ложится на «зубчики» бумаги — неровно, с просветами
+            g = np.random.default_rng(self.rng.getrandbits(32)).random(a.shape).astype(np.float32)
+            g = cv2.GaussianBlur(g, (0, 0), max(0.6, sw * 0.12))
+            g = (g - g.mean()) / (g.std() + 1e-6)
+            a = np.clip(a * 1.6, 0, 1) * np.clip(0.85 + 0.25 * g, 0.35, 1.0) * 0.85 * self.rng.uniform(0.9, 1.05)
+        else:
+            a *= self.f.ink_alpha * self.rng.uniform(0.85, 0.97)
+        self._blend(a, bx, by, lim=lim, tool="pencil" if pencil else "ink")
+        if again and pencil and self.rng.random() < 0.3:     # карандашом часто проводят ещё раз
+            k0, k1 = self.rng.uniform(0, 0.3), self.rng.uniform(0.6, 1.0)
+            e = self.rng.uniform(-1, 1) * 0.05 * xh
+            self._hand_line(x0 + (x1 - x0) * k0 + nx * e, y0 + (y1 - y0) * k0 + ny * e,
+                            x0 + (x1 - x0) * k1 + nx * e, y0 + (y1 - y0) * k1 + ny * e, lim, tool, again=False)
 
     def _pen_line(self, x0, y0, x1, y1, lim=None):
         """Линия ручкой по линейке: ровная, но живая — чуть «дышит» нажим и толщина."""
@@ -537,6 +771,7 @@ class Composer:
         small = TASK_LEFT_SIZE
         # перевод в СІ пишется тут же: «d = 40 см = 0,4 м», а если не влезает — строкой ниже «= 0,4 м»
         lines = [t.heads["given"]] + [g for g, _ in t.given] + ["= " + s for _, s in t.given if s] + t.unknown
+        self._frac_ok = False                    # в «Дано» единицы «кг/м³» — строкой
         with self._size(small):                  # в «Дано» пишут чуть мельче
             lword = max(self._text_width(w) for x in lines for w in x.split())
             # раскладываем «Дано» в колонку шириной до 40 % строки (слово или число не разрываем)…
@@ -567,6 +802,7 @@ class Composer:
                        for row, ind in zip(left, lind) if row)
         wd = max(used + 1.5 * pad + 0.12 * xh, 0.22 * W0)
         n_left = len(left)
+        self._frac_ok = True
 
         def width_at(r):                         # рядом с «Дано» — правая часть, ниже — вся строка
             return (W0 - wd - 1.5 * pad) if r < n_left else (W0 - 0.3 * pad)
@@ -575,11 +811,14 @@ class Composer:
         for s in t.steps:
             m = re.match(r"^\s*(\d+\s*[).])\s+", s)
             ind = self._text_width(m.group(1)) + self.o["word_spacing"] * xh if m else 0.0
+            s = " ".join(underline_marks(s.split()))
+            if len(s.split()) >= 4:
+                s = " ".join(self._add_mistakes(s.split()))
             rr = self._wrap(s, lambda k, r0=len(right): width_at(r0 + k), indent=ind)
             right += rr
             indents += [0.0] + [ind] * (len(rr) - 1)
         if t.answer:
-            ar = self._wrap(t.heads["ans"] + " " + t.answer, lambda k, r0=len(right): width_at(r0 + k))
+            ar = self._wrap(t.heads["ans"] + " " + self._mark_answer(t.answer), lambda k, r0=len(right): width_at(r0 + k))
             right += ar
             indents += [0.0] * len(ar)
         n = max(n_left, len(right))
@@ -595,13 +834,17 @@ class Composer:
                 return
             first, last = seg["rows"][0], seg["rows"][-1]
             lim = (min(r["clip_l"] for r in seg["rows"]), max(r["clip_r"] for r in seg["rows"]))
-            x = seg["x"]
-            ya = first["top"] + row_offset(first, x) - 0.1 * self.pitch
-            yb = last["bottom"] + row_offset(last, x) + 0.05 * self.pitch
-            self._pen_line(x, ya, x + self.rng.uniform(-0.3, 0.3) * pad * 0.3, yb, lim)
+            x, j = seg["x"], self.o["jitter"]
+            # как в тетради: от руки, чуть наискось, начало и конец «где получилось»
+            ya = first["top"] + row_offset(first, x) - self.rng.uniform(0.0, 0.3) * self.pitch
+            yb = last["bottom"] + row_offset(last, x) + self.rng.uniform(-0.05, 0.35) * self.pitch
+            self._hand_line(x, ya, x + self.rng.uniform(-0.4, 0.4) * xh * j, yb, lim)
             if seg["hline"] is not None:
+                # черта под «Дано» начинается у края и заходит за вертикальную линию
                 y, x0 = seg["hline"]
-                self._pen_line(x0, y, x, y + self.rng.uniform(-0.05, 0.05) * self.pitch, lim)
+                x0 += self.rng.uniform(0.0, 0.5) * xh
+                x1 = x + self.rng.uniform(0.3, 1.5) * xh
+                self._hand_line(x0, y, x1, y + self.rng.uniform(-0.12, 0.12) * self.pitch * j, lim)
 
         for i in range(n):
             if i:
@@ -636,12 +879,75 @@ class Composer:
 
     # ---------- отрисовка ----------
     def _draw_items(self, items):
+        if isinstance(items, Frac):
+            return self._draw_frac(items)
         xs, width = self._layout(items)
         x0 = self.x
+        # иногда слово целиком обводят ещё раз (поправили или выделили)
+        self._traced = self.rng.random() < 0.025 * self.o.get("drift", 1.0) and not isinstance(items, Struck)
         for x, (g, k, _) in zip(xs, self._abs(items)):
             self.x = x0 + x
             self._draw_glyph(g, k)
         self.x = x0 + width
+        self.line_empty = False
+        self._traced = False
+        if isinstance(items, Struck):
+            self._strike(x0, x0 + width)
+        self._underline_word(x0, x0 + width, getattr(items, "under", 0))
+
+    def _underline_word(self, x0, x1, n):
+        """Подчёркнутые подряд слова — одной чертой, без разрывов между словами."""
+        prev = getattr(self, "_ul_prev", None)
+        if not n:
+            self._ul_prev = None
+            return
+        if prev and prev[1] == n and prev[2] is self.R and 0 < x0 - prev[0] < 3 * self.xh:
+            x0 = prev[0]
+        self._underline(x0, x1, n)
+        self._ul_prev = (x1, n, self.R)
+
+    def _mark_answer(self, ans):
+        """Итог в ответе часто подчёркивают (иногда двумя чертами): «p ≈ _3,92 кПа_»."""
+        if "_" in ans or self.rng.random() > 0.6:
+            return " ".join(underline_marks(ans.split()))
+        mark = "__" if self.rng.random() < 0.3 else "_"
+        out = []
+        for seg in re.split(r"(;\s*)", ans):
+            m = re.match(r"^(.*[=≈]\s+)(\S.*?)([.;]?)$", seg)
+            out.append(f"{m.group(1)}{mark}{m.group(2)}{mark}{m.group(3)}" if m else seg)
+        return " ".join(underline_marks("".join(out).split()))
+
+    def _underline(self, x0, x1, n=1):
+        """Подчёркивание от руки: чуть кривое, с небольшим заходом вправо."""
+        R, xh = self.R, self.xh
+        lim = (R["clip_l"], R["clip_r"])
+        x1 += self.rng.uniform(0.1, 0.8) * self.o["word_spacing"] * xh
+        for i in range(n):
+            h = 0.22 + 0.22 * i + self.rng.uniform(-0.04, 0.04)
+
+            def y(x):
+                return R["base"] + row_offset(R, x) + self.slope * (x - R["left"]) + h * xh
+            a = x0 - self.rng.uniform(0.0, 0.2) * xh
+            self._hand_line(a, y(a), x1, y(x1) + self.rng.uniform(-0.08, 0.08) * xh, lim, tool="pen")
+
+    def _draw_frac(self, f):
+        """Дробь столбиком в одной строке: числитель и знаменатель мельче, черта ручкой."""
+        R0, xh, x0 = self.R, self.xh, self.x
+        wb, wt = self._frac_w(f)
+        for part, dy in ((f.num, -0.98), (f.den, 0.42)):
+            self.R = dict(R0, base=R0["base"] + dy * xh)
+            self.x = x0 + (wb - self._width(part)) / 2
+            self._draw_items(part)
+        self.R = R0
+        y = R0["base"] + row_offset(R0, x0 + wb / 2) + self.slope * (x0 - R0["left"]) - 0.72 * xh
+        self._hand_line(x0 + 0.05 * xh, y, x0 + wb, y + self.rng.uniform(-0.06, 0.06) * xh,
+                        (R0["clip_l"], R0["clip_r"]), tool="pen")
+        self.x = x0 + wb
+        if f.tail:
+            self.x += 0.08 * xh
+            self._draw_items(f.tail)
+        self._underline_word(x0, x0 + wt, f.under)
+        self.x = x0 + wt
         self.line_empty = False
 
     def _draw_glyph(self, g, k):
@@ -678,20 +984,37 @@ class Composer:
             return k
         a = np.vstack(parts)
         top_px = top * k * (a_up if top < 0 else a_dn)
+        x_shift = 0.0
+        sl = self.hand["slant"] * j
+        if abs(sl) > 0.005:                  # наклон почерка гуляет: сдвиг по x, растущий кверху
+            hh, ww = a.shape
+            rb = -top_px                     # строка базовой линии в картинке
+            off = -min(sl * rb, sl * (rb - hh))
+            M = np.float32([[1, -sl, sl * rb + off], [0, 1, 0]])
+            a = cv2.warpAffine(a, M, (ww + int(math.ceil(abs(sl) * hh)) + 2, hh), flags=cv2.INTER_LINEAR,
+                               borderValue=0)
+            x_shift = off
         # буквы наклоняем вместе с линейкой
         tilt = -math.degrees(math.atan(row_offset(R, self.x + w) - row_offset(R, self.x))
                              / max(w, 1)) if R.get("curve") is not None else 0.0
         a, ox, oy = _rotate(a, tilt + self.rng.uniform(-2, 2) * j)
-        a = cv2.GaussianBlur(a, (0, 0), 0.6) * self.rng.uniform(0.86, 1.0)
-        x0 = int(round(self.x - ox))
+        a = cv2.GaussianBlur(a, (0, 0), 0.6) * self.rng.uniform(0.86, 1.0) * (1 + self.hand["ink"])
+        x0 = int(round(self.x - ox - x_shift))
         y0 = int(round(base + top_px - oy))
         y0 = int(min(max(y0, top_b - oy), bot_b - a.shape[0] + oy))
         self._blend(a, x0, y0)
+        dr = self.o.get("drift", 1.0)
+        if self._traced or self.rng.random() < 0.012 * dr:
+            # «наведённая» буква: обвели ещё раз, чуть мимо — темнее и толще, с двойным краем
+            e = 0.04 * self.xh
+            self._blend(a * self.rng.uniform(0.75, 0.95), x0 + int(round(self.rng.uniform(-e, e))),
+                        y0 + int(round(self.rng.uniform(-e, e))))
         return k
 
-    def _blend(self, a, x0, y0, lim=None):
+    def _blend(self, a, x0, y0, lim=None, tool="ink"):
         """«Умножение», как ручка на бумаге. За красную линию чернила не попадают никогда.
-        lim — свои границы по x (для линий задачи), иначе — границы текущей строки."""
+        lim — свои границы по x (для линий задачи), иначе — границы текущей строки.
+        tool="pencil" — карандаш (на фото серым, при печати — в свой слой)."""
         H, W = self.canvas.shape[:2]
         h, w = a.shape
         cl, cr = lim or (self.R["clip_l"], self.R["clip_r"])
@@ -700,15 +1023,20 @@ class Composer:
         if xa >= xb or ya >= yb:
             return
         a = np.clip(a[ya - y0:yb - y0, xa - x0:xb - x0], 0, 1)
-        reg = self.canvas[ya:yb, xa:xb]
+        canvas = self.canvas
+        if tool == "pencil" and canvas.ndim == 2:
+            if self.pcanvas is None:
+                self.pcanvas = np.zeros_like(canvas)
+            canvas = self.pcanvas
+        reg = canvas[ya:yb, xa:xb]
         if reg.ndim == 2:          # только чернила: покрытие складывается как у ручки
             reg += a * (1 - reg)
         else:
-            reg *= 1 - a[..., None] * (1 - self.ink)
+            reg *= 1 - a[..., None] * (1 - (self.pencil_bgr if tool == "pencil" else self.ink))
         self.used_pages.add(len(self.pages) - 1)
 
 
-DEFAULTS = dict(size=0.36, letter_spacing=-0.03, word_spacing=1.1, indent=2.0, jitter=1.0,
+DEFAULTS = dict(size=0.36, letter_spacing=-0.03, word_spacing=1.1, indent=2.0, jitter=1.0, mistakes=1.0, drift=1.0, task_lines="pencil",
                 descender=0.32, baseline_lift=0.0, cells_per_line=2, pitch_px=0, top_px=0,
                 left_px=0, right_px=0, ink_rgb=None, seed=None)
 MIN_PAPER_W = 2000     # маленькие фото листа увеличиваем, иначе буквы выходят «квадратными»

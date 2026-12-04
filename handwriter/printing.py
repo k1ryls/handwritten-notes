@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import tasks
 from .extract import imwrite_any
-from .render import DEFAULTS, Composer, HandFont
+from .render import DEFAULTS, PENCIL_RGB, Composer, HandFont
 
 PT_PER_MM = 72 / 25.4
 RED_SAFE = 1.5     # мм: ближе этого к красной линии чернила не попадают никогда
@@ -47,6 +47,7 @@ PRINT_DEFAULTS = dict(
     dpi=600,
     front_dx=0.0, front_dy=0.0, back_dx=0.0, back_dy=0.0,   # поправки по пробному листу, мм
     back_rot180=False,           # оборот печатается вверх ногами — переворачиваем заранее
+    feed_rotate=True,            # двойной лист подаётся короткой стороной (205 × 330): влезает в A4-принтер
     ink_choice=1,                # номер цвета из INK_CHOICES (0 — цвет со скана / выбранный вручную)
 )
 
@@ -185,18 +186,28 @@ class PdfWriter:
         self.f.close()
 
 
+def palette(rgb, pencil=PENCIL_RGB):
+    """Код пикселя -> цвет: 0…127 — сколько чернил ручки, 128…255 — сколько карандаша.
+    0 — белая бумага (принтер ничего не печатает)."""
+    v = np.arange(128, dtype=np.float64)[:, None] / 127.0
+    ramp = [255 - v * (255 - np.array(c, np.float64)[None, :]) for c in (rgb, pencil)]
+    return np.round(np.vstack(ramp)).astype(np.uint8)
+
+
 def ink_colorspace(rgb):
-    """Палитра «сколько чернил -> цвет»: 0 — белая бумага (принтер ничего не печатает)."""
-    v = np.arange(256, dtype=np.float64)[:, None] / 255.0
-    pal = np.round(255 - v * (255 - np.array(rgb, np.float64)[None, :])).astype(np.uint8)
-    return b"[/Indexed /DeviceRGB 255 <" + pal.tobytes().hex().encode() + b">]"
+    return b"[/Indexed /DeviceRGB 255 <" + palette(rgb).tobytes().hex().encode() + b">]"
 
 
 # ---------------- страницы в памяти ----------------
-def _pack(canvas):
-    """Готовая страница (покрытие чернилами 0…1) -> сжатые байты: на 600 dpi страница весит
-    десятки мегабайт, а сжатая почти пустая бумага — пару мегабайт."""
-    u = np.round(np.clip(canvas, 0, 1) * 255).astype(np.uint8)
+def _pack(canvas, pencil=None):
+    """Готовая страница (покрытие чернилами 0…1 и карандашом) -> коды палитры, сжатые zlib:
+    на 600 dpi страница весит десятки мегабайт, а сжатая почти пустая бумага — пару мегабайт.
+    Где ручка поверх карандаша — видна ручка."""
+    u = np.round(np.clip(canvas, 0, 1) * 127).astype(np.uint8)
+    if pencil is not None:
+        q = np.round(np.clip(pencil, 0, 1) * 127).astype(np.uint8)
+        top = (q > 0) & (u.astype(np.float32) < q * 0.8)
+        u[top] = 128 + q[top]
     return (zlib.compress(u.tobytes(), 1), u.shape)
 
 
@@ -251,13 +262,20 @@ def _paper_bg(spec, kind, shape):
     return bg
 
 
-def _preview(cov, spec, kind, ink):
+def _preview(codes, spec, kind, ink):
     f = PREVIEW_DPI / spec["dpi"]
-    c = cv2.resize(cov, None, fx=f, fy=f, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-    bg = _paper_bg(spec, kind, c.shape)
-    ink_bgr = np.array(ink[::-1], np.float32) / 255.0
-    out = bg * (1 - c[..., None] * (1 - ink_bgr))
-    return (np.clip(out, 0, 1) * 255).astype(np.uint8)
+    col = palette(ink)[:, ::-1][codes]                       # коды -> цвет (BGR), потом уменьшаем
+    c = cv2.resize(col, None, fx=f, fy=f, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    bg = _paper_bg(spec, kind, c.shape[:2])
+    return (np.clip(bg * c, 0, 1) * 255).astype(np.uint8)
+
+
+def _feed(img, spec, w_mm, h_mm):
+    """Двойной лист 330 × 205 мм кладём в принтер короткой стороной вперёд (205 × 330):
+    такая ширина влезает в обычный A4-принтер, нужна только длина бумаги до 330 мм."""
+    if spec["fmt"] == "bifolio" and spec.get("feed_rotate", True):
+        return np.ascontiguousarray(np.rot90(img, -1)), h_mm, w_mm
+    return img, w_mm, h_mm
 
 
 # ---------------- сборка конспекта для печати ----------------
@@ -334,9 +352,10 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
         for name, front, back in sides:
             for side, ids in (("front", front), ("back", back)):
                 img = _place(np.hstack([page_img(p) for p in ids]), spec, side)
+                img, pw, ph = _feed(img, spec, w_mm, h_mm)
                 data = zlib.compress(img.tobytes(), 6)
                 for k in ("both", side):
-                    pdfs[k].add_page(data, img.shape[1], img.shape[0], w_mm, h_mm, cs)
+                    pdfs[k].add_page(data, img.shape[1], img.shape[0], pw, ph, cs)
     finally:
         for p in pdfs.values():
             p.close()
@@ -350,7 +369,7 @@ def render_print(text, font_dir, spec, out_dir, log=print, **opts):
         log(f"Следующий конспект в этой тетради начните со страницы № {last + 1}.")
     if font.missing:
         log("Нет в почерке (пропущены): " + " ".join(sorted(font.missing)))
-    _write_howto(os.path.join(out_dir, "КАК_ПЕЧАТАТЬ.txt"), spec, sides, w_mm, h_mm)
+    _write_howto(os.path.join(out_dir, "КАК_ПЕЧАТАТЬ.txt"), spec, sides, *_feed(np.zeros((1, 1)), spec, w_mm, h_mm)[1:])
     log(f"Готово: {len(sides)} {'двойных ' if nb else ''}лист(ов) с двух сторон → {out_dir}\n"
         f"Сначала посмотрите превью, потом читайте КАК_ПЕЧАТАТЬ.txt.")
     return previews
@@ -369,8 +388,12 @@ def _write_howto(path, spec, sides, w_mm, h_mm):
         "Масштаб: 100% / «Фактический размер». НЕ «Вписать в страницу» и НЕ «Подогнать по размеру»!",
     ]
     if nb:
+        long_side = max(w_mm, h_mm)
         lines += [
-            f"Лист {w_mm:g} мм длиннее A4 — нужен принтер, который берёт такую бумагу (A3-принтер в копицентре).",
+            (f"Двойной лист кладётся в принтер короткой стороной вперёд, сгибом поперёк ({w_mm:g} мм шириной)."
+             if spec.get("feed_rotate", True) else "Двойной лист кладётся в принтер длинной стороной вперёд."),
+            f"Подойдёт обычный A4-принтер, если в лотке ручной подачи можно задать длину бумаги {long_side:g} мм",
+            "(у большинства можно до 356 мм — формат Legal). Если нельзя — A3-принтер в копицентре.",
             "",
             "Подготовка: разогните скрепки и аккуратно достаньте двойные листы, не путая порядок.",
             "Двойной лист 1 — самый внешний (на нём первая и последняя страницы), дальше — внутрь к середине.",
@@ -552,8 +575,8 @@ def make_test_sheet(font_dir, spec, out_dir, log=print, **opts):
                     inkf = np.array(c, np.float32) / 255.0
                     rgb[ya:yb, xa:xb] = (rgb[ya:yb, xa:xb] * (1 - a * (1 - inkf))).round().astype(np.uint8)
                 del comp, cov
-            img = _place(rgb, spec, side)
-            pdf.add_page(zlib.compress(img.tobytes(), 6), img.shape[1], img.shape[0], Wt, H, b"/DeviceRGB")
+            img, pw, ph = _feed(_place(rgb, spec, side), spec, Wt, H)
+            pdf.add_page(zlib.compress(img.tobytes(), 6), img.shape[1], img.shape[0], pw, ph, b"/DeviceRGB")
     finally:
         pdf.close()
     log(f"Пробный лист → {path}")

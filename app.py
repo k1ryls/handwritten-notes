@@ -27,7 +27,8 @@ g = 9,81 м/с²
 """
 SET_NAMES = {"ru_lower": "русские строчные", "ru_upper": "русские заглавные", "digits": "цифры",
              "punct": "знаки препинания", "en_lower": "латинские строчные", "en_upper": "латинские заглавные",
-             "ua": "украинские буквы (і ї є ґ)"}
+             "ua": "украинские буквы (і ї є ґ)",
+             "physics": "для физики: ρ λ ν μ η Δ α β γ ω φ τ σ π ε θ Σ Ω √ ≈ ° ± · × ² ³ ₁ ₂ → [ ]"}
 
 
 def open_path(p):
@@ -98,7 +99,9 @@ class App(tk.Tk):
     def tab_template(self, nb):
         f = ttk.Frame(nb, padding=12)
         ttk.Label(f, text="Распечатайте шаблон, впишите каждый символ своей ручкой и сфотографируйте листы.\n"
-                          "Чем больше вариантов каждой буквы, тем живее получится текст.",
+                          "Чем больше вариантов каждой буквы, тем живее получится текст.\n"
+                          "Совет: один из вариантов каждой буквы обведите ещё раз (как «наведённую» букву) —\n"
+                          "в конспекте такие буквы будут попадаться, как в настоящей тетради.",
                   justify="left").pack(anchor="w")
         self.sets = {}
         box = ttk.LabelFrame(f, text="Какие символы", padding=8)
@@ -110,7 +113,7 @@ class App(tk.Tk):
         row = ttk.Frame(f)
         row.pack(fill="x", pady=4)
         ttk.Label(row, text="Вариантов каждого символа:").pack(side="left")
-        self.variants = tk.IntVar(value=2)
+        self.variants = tk.IntVar(value=3)
         ttk.Spinbox(row, from_=1, to=4, textvariable=self.variants, width=4).pack(side="left", padx=5)
         row2 = ttk.Frame(f)
         row2.pack(fill="x", pady=4)
@@ -241,7 +244,9 @@ class App(tk.Tk):
                 ("indent", "Красная строка", 2.0, 0.0, 6.0, 0.5),
                 ("descender", "Хвосты ниже линии (доля)", 0.32, 0.0, 0.45, 0.02),
                 ("cells_per_line", "Клеток на строку (лист в клетку)", 2, 1, 3, 1),
-                ("pitch_px", "Шаг строк вручную, px (0 = авто)", 0, 0, 400, 1)]
+                ("pitch_px", "Шаг строк вручную, px (0 = авто)", 0, 0, 400, 1),
+                ("mistakes", "Зачёркивания (на 100 слов, 0 = нет)", 1.0, 0.0, 5.0, 0.5),
+                ("drift", "Неровность почерка (0 = ровно)", 1.0, 0.0, 2.5, 0.1)]
         for i, (key, label, val, lo, hi, step) in enumerate(spec):
             var = tk.DoubleVar(value=val)
             self.opt[key] = var
@@ -249,6 +254,9 @@ class App(tk.Tk):
             ttk.Spinbox(g, from_=lo, to=hi, increment=step, textvariable=var, width=7).grid(
                 row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=4)
         self.ink = None
+        self.pencil_lines = tk.BooleanVar(value=True)
+        ttk.Checkbutton(g, text="Линии в задачах — карандашом (иначе ручкой)", variable=self.pencil_lines).grid(
+            row=len(spec) // 2 + 1, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
         r = ttk.Frame(f)
         r.pack(fill="x")
         self.ink_btn = ttk.Button(r, text="Цвет чернил: как на скане", command=self.pick_ink)
@@ -324,6 +332,7 @@ class App(tk.Tk):
             messagebox.showwarning("Конспект", "В настройках должны быть числа (дробная часть через точку).")
             return None
         o["cells_per_line"] = int(o["cells_per_line"])
+        o["task_lines"] = "pencil" if self.pencil_lines.get() else "pen"
         o["ink_rgb"] = self.ink
         return o
 

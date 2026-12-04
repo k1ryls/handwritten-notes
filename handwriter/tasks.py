@@ -314,4 +314,12 @@ def write(comp, text):
         if kind == "task":
             comp.task(x)
         else:
-            comp.paragraph(x)
+            # «Задача 3. Умова…» в тетради пишут как «№3» — отдельной строкой или прямо перед умовою
+            m = re.match(r"^\s*(?:Задача|Задание|Завдання)\s*№?\s*(\d+)\s*[.:)]?\s+(.*)$", x, re.S)
+            if m and comp.rng.random() < 0.5:
+                comp.paragraph("№" + m.group(1), indent=False)
+                comp.paragraph(m.group(2))
+            elif m:
+                comp.paragraph(f"№{m.group(1)}. {m.group(2)}")
+            else:
+                comp.paragraph(x)

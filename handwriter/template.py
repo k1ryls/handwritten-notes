@@ -32,18 +32,40 @@ CHARSETS = {
     "en_lower": "abcdefghijklmnopqrstuvwxyz",
     "en_upper": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "ua": "іїєґІЇЄҐ",
+    "physics": "ρλνμηΔαβγωφτσπεθΣΩ√≈°±·×²³₁₂→[]",
 }
-DEFAULT_SETS = ["ru_lower", "ru_upper", "digits", "punct", "en_lower", "en_upper", "ua"]
+DEFAULT_SETS = ["ru_lower", "ru_upper", "digits", "punct", "en_lower", "en_upper", "ua", "physics"]
 
 
-def load_font(size):
-    for name in ("arial.ttf", "segoeui.ttf", "DejaVuSans.ttf"):
+def load_font(size, names=("arial.ttf", "segoeui.ttf", "DejaVuSans.ttf")):
+    for name in names:
         for path in (name, os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts", name)):
             try:
                 return ImageFont.truetype(path, size)
             except OSError:
                 pass
     return ImageFont.load_default(size)
+
+
+FALLBACK_FONTS = ("arial.ttf", "segoeui.ttf", "cambria.ttc", "seguisym.ttf", "DejaVuSans.ttf")
+
+
+def _has_glyph(font, ch):
+    """Есть ли символ в шрифте: отсутствующий рисуется тем же «квадратиком», что и заведомо пустой код."""
+    def ink(c):
+        im = Image.new("L", (160, 160), 0)
+        ImageDraw.Draw(im).text((20, 20), c, fill=255, font=font)
+        return im.tobytes()
+    return ink(ch) != ink(chr(0x10FFFD))
+
+
+def label_font(ch, size):
+    """Шрифт подписи клетки, в котором символ ch есть (₁ ₂ нет в Arial — берём Cambria/Segoe UI Symbol)."""
+    for name in FALLBACK_FONTS:
+        f = load_font(size, (name,))
+        if _has_glyph(f, ch):
+            return f
+    return load_font(size)
 
 
 def build_char_list(sets=None, extra=""):
@@ -121,7 +143,8 @@ def render_page(layout, page):
         d.rectangle([x, y, x + w, y + h], outline=(150, 150, 150), width=2)
         _dotted_hline(d, x, x + w, cell["baseline"], (195, 195, 195))
         label = cell["char"] if cell["char"] != " " else "␣"
-        d.text((x + 4, y - LABEL_H + 2), label, fill=(110, 110, 110), font=lab_font)
+        d.text((x + 4, y - LABEL_H + 2), label, fill=(110, 110, 110),
+               font=lab_font if _has_glyph(lab_font, label) else label_font(label, 42))
         d.text((x + w - 50, y - LABEL_H + 18), f"{cell['variant'] + 1}", fill=(170, 170, 170), font=small)
     return img
 
