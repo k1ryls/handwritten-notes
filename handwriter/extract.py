@@ -211,6 +211,16 @@ def _smooth_boxes(cells, boxes, tol=14):
 SINGLE_STROKE = set(".,-'")    # такие знаки — один штрих: берём самый заметный, остальное мусор
 
 
+def frame_like(vals, x, y, cw, ch, W, H, band=3):
+    """Остаток серой рамки клетки: бледнее ручки (ядро < 0.92), прижат к краю вырезки и тянется
+    вдоль него больше чем на половину стороны. Настоящие штрихи ручки — с ядром ≈ 1.0."""
+    if np.percentile(vals, 95) >= 0.92:
+        return False
+    at_lr = x <= band or x + cw >= W - band
+    at_tb = y <= band or y + ch >= H - band
+    return (at_lr and ch >= 0.5 * H) or (at_tb and cw >= 0.5 * W)
+
+
 def clean_alpha(a, edges, crop_w, crop_h, v_frac=0.3, single=False):
     """Оставляет сам символ: убирает пылинки, бледные пятна/тени и остатки рамки у краёв.
 
@@ -238,6 +248,8 @@ def clean_alpha(a, edges, crop_w, crop_h, v_frac=0.3, single=False):
         near_r = edges.get("right") is not None and x + cw >= edges["right"] - band
         if (thin_h and (near_t or near_b)) or (thin_v and (near_l or near_r)):
             continue                                  # кусок рамки
+        if frame_like(vals, x, y, cw, ch, a.shape[1], a.shape[0], band):
+            continue                                  # бледная рамка, которую лист сдвинул в вырезку
         if edges.get("top") is not None and y + ch <= edges["top"] + band + 8 and ch < 0.2 * crop_h:
             continue                                  # кусочек печатной подсказки над рамкой
         if edges.get("bottom") is not None and y >= edges["bottom"] - band - 8 and ch < 0.2 * crop_h:

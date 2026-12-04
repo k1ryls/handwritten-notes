@@ -11,11 +11,14 @@ import numpy as np
 from PIL import Image
 
 from . import symbols, tasks
-from .extract import INSET, SINGLE_STROKE, clean_alpha, expand_pdfs, imread_any, imwrite_any, trim
+from .extract import (INSET, SINGLE_STROKE, clean_alpha, expand_pdfs, frame_like, imread_any,
+                      imwrite_any, trim)
 from .paper import auto_orient, detect_lines, plan_rows, preview_rows, row_offset
 
 # Буквы без выносных элементов — по ним меряем высоту строчных (x-height) почерка.
 XH_CHARS = set("аеиоснмпшacemnorsuvwxz")
+# буквы с хвостом вниз (в прописи): их низ не на линии строки
+DESC_CHARS = set("рудфзщцДЦЩУgjpqyf")
 
 # Если символа нет в шрифте — чем его заменить (похожие буквы кириллицы/латиницы и т.п.).
 FALLBACK = {
@@ -149,7 +152,9 @@ class HandFont:
             if not os.path.exists(path):      # букву удалили вручную — пропускаем
                 continue
             a = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE).astype(np.float32) / 255.0
-            g = dict(g, img=a)
+            g = self._strip_frame(dict(g, img=a))
+            if g is None:
+                continue
             if g.get("clean", 0) < 2 and geo:
                 g = self._repair(g, *geo)      # шрифт, собранный старой версией
                 if g is None:
@@ -168,6 +173,25 @@ class HandFont:
             # дефис из шаблона вырезался точкой — «будь.який», «Гідростат.» — рисуем его ручкой
             self.by_char["-"] = [dict(g, char="-") for g in
                                  symbols.synth("‐", self.xheight, self.stroke_w, self.ink_alpha)]
+
+    @staticmethod
+    def _strip_frame(g):
+        """Убирает бледный остаток рамки клетки, если он попал в букву (у «/» выходило «Т»)."""
+        a = g["img"]
+        n, lab, st, _ = cv2.connectedComponentsWithStats((a > 0.15).astype(np.uint8), connectivity=8)
+        if n <= 2:
+            return g
+        H, W = a.shape
+        drop = [i for i in range(1, n)
+                if frame_like(a[lab == i], *st[i][:4], W, H)]
+        if not drop or len(drop) == n - 1:
+            return g
+        a = a * ~np.isin(lab, drop)
+        t = trim(a, pad=3)
+        if t is None:
+            return g
+        img, y0, x0 = t
+        return dict(g, img=img, w=img.shape[1], h=img.shape[0], top=g["top"] + y0, prof=None)
 
     def _pen(self):
         """Толщина штриха ручки (px шаблона) и плотность чернил — для дорисованных символов
@@ -202,11 +226,15 @@ class HandFont:
                 centre = g["top"] + g["h"] / 2
                 g.update(img=img, w=img.shape[1], h=img.shape[0],
                          top=int(round(top * xh if top is not None else centre - img.shape[0] / 2)))
-        # строчные без хвостов, вписанные в шаблон выше или ниже пунктира, ставим на линию
-        for ch in XH_CHARS:
-            for g in self.by_char.get(ch, []):
+        # буквы и цифры без хвостов, вписанные в шаблон выше или ниже пунктира, ставим на линию
+        # (иначе такая «т» в тексте подпрыгивает над строкой)
+        for ch, gl in self.by_char.items():
+            if not (ch.isalpha() or ch in "0123456789") or ch in DESC_CHARS or not ch.isprintable():
+                continue
+            lo, hi = (-0.1, 0.2) if ch in XH_CHARS else (-0.15, 0.25)
+            for g in gl:
                 bottom = g["top"] + g["h"]
-                if bottom < -0.1 * xh or bottom > 0.2 * xh:
+                if bottom < lo * xh or bottom > hi * xh:
                     g["top"] = int(round(0.03 * xh - g["h"]))
 
     def profile(self, g):
