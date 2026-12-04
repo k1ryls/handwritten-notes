@@ -10,8 +10,59 @@ from .template import ARUCO_DICT, BASELINE_FRAC, COLS, render_page
 INSET = 9          # отступ внутрь от рамки, px шаблона
 
 
+PDF_PAGE = "#стр."  # «скан.pdf#стр.2» — вторая страница PDF
+PDF_DPI = 300
+
+
+def _fitz():
+    try:
+        import pymupdf as fitz  # PyMuPDF
+    except ImportError:
+        raise ValueError("Для PDF нужна библиотека PyMuPDF: закройте программу и запустите run.bat "
+                         "(он сам её поставит).")
+    return fitz
+
+
+def _pdf_ref(path):
+    """«файл.pdf#стр.N» -> (файл.pdf, N); просто PDF -> (файл.pdf, 1); не PDF -> (путь, None)."""
+    base, sep, num = str(path).rpartition(PDF_PAGE)
+    if sep and base.lower().endswith(".pdf") and num.isdigit():
+        return base, int(num)
+    if str(path).lower().endswith(".pdf"):
+        return str(path), 1
+    return str(path), None
+
+
+def expand_pdfs(paths):
+    """Каждый PDF -> по ссылке на каждую страницу («скан.pdf#стр.1», «#стр.2», …); остальное как есть."""
+    out = []
+    for p in paths:
+        base, num = _pdf_ref(p)
+        if num is None or PDF_PAGE in str(p):
+            out.append(p)
+            continue
+        with _fitz().open(base) as doc:
+            n = doc.page_count
+        out += [base if n == 1 else f"{base}{PDF_PAGE}{k}" for k in range(1, n + 1)]
+    return out
+
+
+def _read_pdf_page(path, num, dpi=PDF_DPI):
+    with _fitz().open(path) as doc:
+        if not 1 <= num <= doc.page_count:
+            raise ValueError(f"В «{os.path.basename(path)}» нет страницы {num}")
+        pix = doc[num - 1].get_pixmap(dpi=dpi, alpha=False)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.n == 1:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    return cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR)
+
+
 def imread_any(path):
-    """cv2.imread не понимает русские пути на Windows — читаем через numpy."""
+    """Фото или страница PDF. cv2.imread не понимает русские пути на Windows — читаем через numpy."""
+    base, num = _pdf_ref(path)
+    if num is not None:
+        return _read_pdf_page(base, num)
     data = np.fromfile(path, dtype=np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
@@ -234,7 +285,7 @@ def extract_font(photo_paths, font_dir, log=print):
     crop_w, crop_h = bw - 2 * INSET, bh - 2 * INSET
 
     by_id = {p["page"]: p for p in layout["pages"]}
-    for path in photo_paths:
+    for path in expand_pdfs(photo_paths):
         name = os.path.basename(path)
         pages, unknown = _find_pages(imread_any(path), layout)
         if not pages:

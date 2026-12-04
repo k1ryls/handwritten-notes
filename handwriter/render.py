@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from . import symbols, tasks
-from .extract import INSET, SINGLE_STROKE, clean_alpha, imread_any, imwrite_any, trim
+from .extract import INSET, SINGLE_STROKE, clean_alpha, expand_pdfs, imread_any, imwrite_any, trim
 from .paper import auto_orient, detect_lines, plan_rows, preview_rows, row_offset
 
 # Буквы без выносных элементов — по ним меряем высоту строчных (x-height) почерка.
@@ -1052,18 +1052,19 @@ def read_text(path):
     raise ValueError("Не удалось прочитать текст (нужна кодировка UTF-8 или Windows-1251).")
 
 
-IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".pdf")
 
 
 def list_sheets(path):
-    """Папка -> все фото листов в ней по порядку имён (1_…, 2_…, 10_…); файл -> [файл]."""
+    """Папка -> все фото листов в ней по порядку имён (1_…, 2_…, 10_…); файл -> [файл].
+    PDF раскладывается на страницы: каждая страница — отдельный лист."""
     if isinstance(path, (list, tuple)):
-        return list(path)
+        return expand_pdfs(list(path))
     if os.path.isdir(path):
         files = [os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith(IMG_EXT)]
-        return sorted(files, key=lambda p: [int(t) if t.isdigit() else t.lower()
-                                            for t in re.split(r"(\d+)", os.path.basename(p))])
-    return [path]
+        return expand_pdfs(sorted(files, key=lambda p: [int(t) if t.isdigit() else t.lower()
+                                                        for t in re.split(r"(\d+)", os.path.basename(p))]))
+    return expand_pdfs([path])
 
 
 def _load_sheet(path, log):

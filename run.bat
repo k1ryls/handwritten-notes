@@ -13,4 +13,9 @@ if errorlevel 1 (
     )
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
 )
+".venv\Scripts\python.exe" -c "import pymupdf" >nul 2>&1
+if errorlevel 1 (
+    echo Ставлю библиотеку для PDF, это займёт минуту...
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+)
 start "" ".venv\Scripts\pythonw.exe" app.py

@@ -191,7 +191,8 @@ class App(tk.Tk):
         if not os.path.exists(os.path.join(fd, "layout.json")):
             messagebox.showwarning("Почерк", "Сначала создайте шаблон на вкладке 1 (в этой же папке почерка).")
             return
-        files = filedialog.askopenfilenames(filetypes=[("Изображения", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp")])
+        files = filedialog.askopenfilenames(filetypes=[("Фото и PDF", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.pdf"),
+                                                    ("PDF", "*.pdf"), ("Все файлы", "*.*")])
         if files:
             self.log("Обработка фото…")
             self.run_bg(lambda: extract_font(list(files), fd, log=self.log))
@@ -288,7 +289,8 @@ class App(tk.Tk):
                 messagebox.showerror("Текст", str(e))
 
     def pick_paper(self):
-        p = filedialog.askopenfilename(filetypes=[("Изображения", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp")])
+        p = filedialog.askopenfilename(filetypes=[("Фото и PDF", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.pdf"),
+                                                    ("PDF", "*.pdf"), ("Все файлы", "*.*")])
         if p:
             self.paper.set(p)
 
