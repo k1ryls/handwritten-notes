@@ -479,9 +479,10 @@ def plan_rows(info, cells_per_line=2, descender=0.32, baseline_lift=0.0,
 
 
 def row_offset(row, x):
-    """На сколько px строка в точке x ниже (+) или выше (−), чем в начале строки."""
+    """На сколько px строка в точке x ниже (+) или выше (−), чем в начале строки.
+    curve_base — исходная линия строки, если base сдвинут (числитель/знаменатель дроби)."""
     cv = row.get("curve")
-    return curve_y(cv, x) - row["base"] if cv is not None else 0.0
+    return curve_y(cv, x) - row.get("curve_base", row["base"]) if cv is not None else 0.0
 
 
 def preview_rows(img, rows):

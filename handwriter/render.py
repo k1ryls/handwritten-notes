@@ -1023,7 +1023,7 @@ class Composer:
         R0, xh, x0 = self.R, self.xh, self.x
         wb, wt = self._frac_w(f)
         for part, dy in ((f.num, -0.98), (f.den, 0.42)):
-            self.R = dict(R0, base=R0["base"] + dy * xh)
+            self.R = dict(R0, base=R0["base"] + dy * xh, curve_base=R0.get("curve_base", R0["base"]))
             self.x = x0 + (wb - self._width(part)) / 2
             self._draw_items(part)
         self.R = R0
