@@ -170,6 +170,7 @@ class HandFont:
                 g = self._repair(g, *geo)      # шрифт, собранный старой версией
                 if g is None:
                     continue
+                g = self._strip_frame(g, meta.get("crop_top"))   # починка могла снова захватить край клетки
             self.by_char.setdefault(g["char"], []).append(g)
         if not self.by_char:
             raise ValueError("В шрифте нет ни одного символа — сначала загрузите фото шаблона.")
@@ -208,6 +209,11 @@ class HandFont:
                 or (crop_top is not None and st[i, cv2.CC_STAT_AREA] * 3 <= big     # подпись клетки:
                     and g["top"] + st[i, cv2.CC_STAT_TOP] <= crop_top + 45           # в самом верху,
                     and (st[i, 0] + st[i, 2] <= bx or st[i, 0] >= bx + bw))]          # сбоку от буквы
+        # край клетки (часто пунктир, слипшийся в линию): тонкий, намного выше буквы, сбоку от неё
+        # (у «c» выходила палочка «|» перед словом)
+        drop += [i for i in range(1, n) if i != bi and i not in drop
+                 and st[i, 2] <= 8 and st[i, 3] >= max(1.6 * bh, 40)
+                 and (st[i, 0] + st[i, 2] <= bx or st[i, 0] >= bx + bw)]
         if not drop or len(drop) == n - 1:
             return g
         a = a * ~np.isin(lab, drop)
@@ -260,6 +266,12 @@ class HandFont:
                 bottom = g["top"] + g["h"]
                 if bottom < lo * xh or bottom > hi * xh:
                     g["top"] = int(round(0.03 * xh - g["h"]))
+        # строчные с хвостом вниз, вписанные в шаблон целиком над пунктиром: хвост поднимался
+        # в строку, «g» выглядела как «9». Ставим тело буквы на строку, хвост — вниз.
+        for ch in "gjpqyрузщц":
+            for g in self.by_char.get(ch, []):
+                if g["top"] + g["h"] < 0.25 * xh and g["h"] > 1.2 * xh:
+                    g["top"] = int(round(-1.02 * xh))
 
     def profile(self, g):
         """Левый и правый край чернил символа по высоте (сетка YGRID, единицы шрифта).
